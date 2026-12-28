@@ -91,7 +91,7 @@ class ResponseRenderer(val maxChars: Int) {
             append("Defender API returned HTTP ${response.status}")
             code?.let { append(" ($it)") }
             append('.')
-            statusHint(response.status)?.let { append(' ').append(it) }
+            hintFor(response)?.let { append(' ').append(it) }
             val detail = message ?: response.text.takeIf { it.isNotBlank() && parsed == null }
             if (detail != null) {
                 val cleaned = PromptShield.clean(detail.take(MAX_ERROR_DETAIL))
@@ -180,6 +180,20 @@ class ResponseRenderer(val maxChars: Int) {
         private const val MAX_ERROR_DETAIL = 2_000
         private val LIST_KEYS = listOf("value", "Results", "results")
         private val ERROR_CODE = Regex("^[A-Za-z0-9_.]{1,64}$")
+
+        /** For a state change that may have taken effect although no success was seen. */
+        internal const val OUTCOME_UNKNOWN =
+            "The outcome is unknown: the action may have been accepted. Do not repeat it yet; first check " +
+                "defender_list_machine_actions, or the device, tag or indicator it targets."
+        private const val MAX_SHOWN_RETRY_SECONDS = 86_400L
+
+        /** [statusHint] plus what this particular response adds: how long to wait, or an uncertain state change. */
+        internal fun hintFor(response: DefenderClient.ApiResponse): String? = when {
+            response.outcomeUnknown -> "Defender service error. $OUTCOME_UNKNOWN"
+            response.status == 429 && response.retryAfterSeconds != null ->
+                "${statusHint(429)} Retry after ${response.retryAfterSeconds.coerceAtMost(MAX_SHOWN_RETRY_SECONDS)} seconds."
+            else -> statusHint(response.status)
+        }
 
         /** Server-authored next step for an HTTP status. Never quotes the response. */
         internal fun statusHint(status: Int): String? = when (status) {

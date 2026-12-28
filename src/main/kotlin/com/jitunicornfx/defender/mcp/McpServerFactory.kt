@@ -20,7 +20,7 @@ import kotlinx.serialization.json.JsonObject
 import java.io.IOException
 
 const val SERVER_NAME = "microsoft-defender-mcp"
-const val SERVER_VERSION = "0.4.0"
+const val SERVER_VERSION = "0.4.1"
 
 /**
  * Process-wide pieces shared by every MCP session: one API client per tenant (its own token cache,
@@ -176,6 +176,7 @@ internal const val SERVER_INSTRUCTIONS =
  */
 suspend fun invokeTool(spec: ToolSpec, arguments: JsonObject?, context: ToolContext, approver: Approver): CallToolResult {
     var resolved: TenantContext? = null
+    var call: ToolCall? = null
     // In multi-tenant mode every failure says which tenant it concerns.
     fun where() = resolved?.takeIf { context.isMultiTenant }?.let { " for tenant '${it.name}'" } ?: ""
     return try {
@@ -190,7 +191,7 @@ suspend fun invokeTool(spec: ToolSpec, arguments: JsonObject?, context: ToolCont
                         "${tenant.accessLevel.name.lowercase().replace('_', '-')}. Nothing was changed.",
                 )
             } else {
-                val result = spec.handler(ToolCall(spec, args, context, approver, tenant))
+                val result = spec.handler(ToolCall(spec, args, context, approver, tenant).also { call = it })
                 // Server-authored attribution, so data from different tenants is never confused.
                 if (context.isMultiTenant) result.copy(content = listOf(TextContent("Tenant: ${tenant.name}")) + result.content) else result
             }
@@ -200,10 +201,19 @@ suspend fun invokeTool(spec: ToolSpec, arguments: JsonObject?, context: ToolCont
     } catch (e: IllegalArgumentException) {
         errorResult("Invalid arguments for '${spec.name}'${where()}: ${e.message ?: "invalid value"} Fix the arguments and retry.")
     } catch (e: TokenAcquisitionException) {
+        call?.approvedActionNotSent()
         errorResult("'${spec.name}' could not authenticate${where()}: ${e.message}")
+    } catch (e: QuotaWaitExceededException) {
+        call?.approvedActionNotSent()
+        errorResult("'${spec.name}' stopped${where()}: ${e.message}" + if (spec.readOnly) "" else " Nothing was changed.")
+    } catch (e: OutcomeUnknownException) {
+        val what = if (e.timedOut) "timed out waiting for the Defender API${where()}" else "failed with a network error${where()} (${e.cause::class.simpleName})"
+        errorResult("'${spec.name}' $what. ${ResponseRenderer.OUTCOME_UNKNOWN}")
     } catch (_: HttpRequestTimeoutException) {
+        call?.approvedActionNotSent() // a state change that may have been sent is an OutcomeUnknownException
         errorResult("'${spec.name}' timed out waiting for the Defender API${where()}. Narrow the request or retry later.")
     } catch (e: IOException) {
+        call?.approvedActionNotSent()
         errorResult("'${spec.name}' failed with a network error${where()} (${e::class.simpleName}). Retrying may succeed.")
     } catch (e: Exception) {
         errorResult("'${spec.name}' failed unexpectedly${where()} (${e::class.simpleName}).")

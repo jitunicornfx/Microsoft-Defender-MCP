@@ -9,7 +9,11 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.utils.io.core.remaining
 import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -27,6 +31,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipFile
+import kotlin.coroutines.EmptyCoroutineContext
 
 /**
  * Downloads a newer release and installs it over the JAR this server is running from.
@@ -98,6 +103,11 @@ object UpdateInstaller {
 
     /** Longest [keepStagedFresh]'s close() waits for a tick already in progress (one setLastModified). */
     private const val HEARTBEAT_STOP_WAIT_MILLIS = 2_000L
+
+    /** How long an exiting server waits for its siblings to exit too; see [installStagedAtShutdown]. */
+    const val SOLE_USE_WAIT_MILLIS = 1_000L
+
+    private const val SOLE_USE_RETRY_MILLIS = 100L
 
     /** What happened, for logging and for the notification sent to the MCP client. */
     sealed interface Outcome {
@@ -466,7 +476,8 @@ object UpdateInstaller {
         val digest = MessageDigest.getInstance("SHA-256")
         var written = 0L
         val channel = response.bodyAsChannel()
-        destination.outputStream().buffered().use { out ->
+        FileOutputStream(destination).use { file ->
+            val out = file.buffered()
             val buffer = ByteArray(64 * 1024)
             while (true) {
                 val read = channel.readAvailable(buffer, 0, buffer.size)
@@ -479,6 +490,10 @@ object UpdateInstaller {
                 digest.update(buffer, 0, read)
                 out.write(buffer, 0, read)
             }
+            out.flush()
+            // On disk before it can replace the only installed copy: tryAtomicSwap keeps no backup, and a
+            // power cut could otherwise persist the rename but not the bytes.
+            file.fd.sync()
         }
         if (written != asset.sizeBytes) return null
         return digest.digest().toHex()
@@ -603,17 +618,34 @@ object UpdateInstaller {
      * Returns an [Outcome] describing what happened; never throws. When the target cannot be
      * replaced while running (Windows), the verified download is left staged and
      * [installStagedAtShutdown] completes the swap as the JVM exits.
+     *
+     * Cancelling [cancelWith] (the caller's own job by default) stops the download and deletes the
+     * partial file. It does not stop what follows a finished download, and the [Outcome] is returned
+     * even to a cancelled caller: discarded, a [Outcome.Staged] file would be left with no owner.
      */
     suspend fun install(
         result: UpdateChecker.Result,
         engine: HttpClientEngine? = null,
         targetJar: File? = runningJar(),
-    ): Outcome = withContext(Dispatchers.IO) {
-        val version = result.latestVersion ?: return@withContext Outcome.Skipped
+        cancelWith: Job? = null,
+    ): Outcome {
+        val job = cancelWith ?: currentCoroutineContext()[Job]
+        // Two steps: withContext drops the result of a dispatch whose caller is cancelled, and here the
+        // dispatch's caller is the non-cancellable block.
+        return withContext(NonCancellable) { withContext(Dispatchers.IO) { installBlocking(result, engine, targetJar, job) } }
+    }
+
+    private fun installBlocking(
+        result: UpdateChecker.Result,
+        engine: HttpClientEngine?,
+        targetJar: File?,
+        job: Job?,
+    ): Outcome {
+        val version = result.latestVersion ?: return Outcome.Skipped
         val asset = result.asset
-            ?: return@withContext Outcome.Failed("release $version publishes no verifiable .jar asset")
+            ?: return Outcome.Failed("release $version publishes no verifiable .jar asset")
         val target = targetJar
-            ?: return@withContext Outcome.Failed("not running from a .jar, so there is nothing to replace")
+            ?: return Outcome.Failed("not running from a .jar, so there is nothing to replace")
 
         // Serialise the whole download-verify-swap against other processes started from this JAR.
         val locked = withInstallLock(target) {
@@ -622,9 +654,18 @@ object UpdateInstaller {
             // and the shutdown swap refuses to write over anything else; see installStagedAtShutdown.
             val targetSha256 = sha256Of(target)
                 ?: return@withInstallLock Outcome.Failed("could not read ${target.name}, so an update cannot be checked against it")
-            // The published bytes are already what is running (a release whose JAR reports an older
-            // version): nothing to download, and nothing to reinstall on every start.
-            if (asset.sha256.equals(targetSha256, ignoreCase = true)) return@withInstallLock Outcome.Skipped
+            // The published bytes are already on disk: nothing to download. Either a sibling server has
+            // installed the release since this one started, and a restart runs it, or the release's JAR
+            // reports an older version, and must not be reinstalled on every start.
+            if (asset.sha256.equals(targetSha256, ignoreCase = true)) {
+                val installedBySibling = version != result.currentVersion && looksLikeServerJar(target, expectedVersion = version)
+                return@withInstallLock if (installedBySibling) Outcome.Installed(version, target.absolutePath) else Outcome.Skipped
+            }
+            // [result] can be a day old. A sibling server may have installed something newer since, which must not be undone.
+            val onDiskVersion = runCatching { ZipFile(target).use(::manifestVersion) }.getOrNull()
+            if (onDiskVersion != null && UpdateChecker.compareVersions(onDiskVersion, version) > 0) {
+                return@withInstallLock Outcome.Installed(onDiskVersion, target.absolutePath)
+            }
             // A unique staging file, created exclusively: two processes can never share one, and a
             // pre-existing file left by someone else is never adopted or deleted.
             val stagedPath = runCatching {
@@ -637,8 +678,12 @@ object UpdateInstaller {
                 return Outcome.Failed(reason)
             }
 
-            val streamedDigest = runBlocking { downloadTo(asset, staged, engine) }
-                ?: return@withInstallLock fail("download of $version failed or exceeded its advertised size")
+            // A child of [job], or cancelling the caller would not reach the download.
+            val streamedDigest = try {
+                runBlocking(job ?: EmptyCoroutineContext) { downloadTo(asset, staged, engine) }
+            } catch (e: CancellationException) {
+                return@withInstallLock fail("download of $version was stopped because the server is shutting down")
+            } ?: return@withInstallLock fail("download of $version failed or exceeded its advertised size")
 
             // Two checks, deliberately: the streamed digest catches a tampered/truncated transfer,
             // and re-hashing the file catches anything that touched it after it was written. The
@@ -662,7 +707,7 @@ object UpdateInstaller {
                 Outcome.Staged(version, staged.absolutePath, asset.sha256, targetSha256)
             }
         }
-        when (locked) {
+        return when (locked) {
             is LockResult.Acquired -> locked.value
             LockResult.Contended -> Outcome.Failed("another process is already installing an update")
             is LockResult.Unavailable -> Outcome.Failed(locked.reason)
@@ -676,8 +721,17 @@ object UpdateInstaller {
      *
      * [targetSha256] is [Outcome.Staged.targetSha256]. The caller must have closed
      * [keepStagedFresh]'s handle: on Windows it holds the stage open, which blocks deleting it.
+     *
+     * A client that closes several servers together leaves them exiting within moments of each other,
+     * so other servers still running get up to [soleUseWaitMillis] to finish before this gives up.
      */
-    fun installStagedAtShutdown(staged: File, target: File, expectedSha256: String, targetSha256: String): Boolean {
+    fun installStagedAtShutdown(
+        staged: File,
+        target: File,
+        expectedSha256: String,
+        targetSha256: String,
+        soleUseWaitMillis: Long = SOLE_USE_WAIT_MILLIS,
+    ): Boolean {
         if (!staged.isFile) {
             // keepStagedFresh makes this rare, but a sibling's sweep is still the likeliest cause —
             // a heartbeat that could not run, a filesystem that ignores the pin. Silence here looks
@@ -703,19 +757,29 @@ object UpdateInstaller {
             runCatching { staged.delete() }
             return false
         }
-        // Only swap when no other process from this JAR is mid-install.
-        val locked = withInstallLock(target) {
+        // Only swap when no other process from this JAR is mid-install. The install lock is taken afresh for every
+        // attempt, so waiting here never blocks a restarted server's own install.
+        fun attempt(): LockResult<LockResult<Boolean>> = withInstallLock(target) {
             // Staged possibly days ago. If the JAR is no longer what this update was meant to replace,
             // somebody has installed something since — most likely NEWER, by a sibling server.
             // Writing this copy over it would be a silent downgrade, possibly past a security fix.
             if (sha256Of(target) != targetSha256) {
                 System.err.println("[defender-mcp] ${target.name} changed since this update was staged; not overwriting it.")
                 runCatching { staged.delete() }
-                return@withInstallLock false
+                return@withInstallLock LockResult.Acquired(false)
             }
             // This process's own marker goes first, or it would be the "other server" it waits for.
             releaseRunningLock()
-            when (val sole = withSoleUse(target) { overwriteInPlace(staged, target, expectedSha256) }) {
+            withSoleUse(target) { overwriteInPlace(staged, target, expectedSha256) }
+        }
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(soleUseWaitMillis)
+        var locked = attempt()
+        while (locked is LockResult.Acquired && locked.value == LockResult.Contended && System.nanoTime() < deadline) {
+            Thread.sleep(SOLE_USE_RETRY_MILLIS)
+            locked = attempt()
+        }
+        return when (locked) {
+            is LockResult.Acquired -> when (val sole = locked.value) {
                 is LockResult.Acquired -> sole.value
                 LockResult.Contended -> {
                     System.err.println(
@@ -734,9 +798,7 @@ object UpdateInstaller {
                     false
                 }
             }
-        }
-        return when (locked) {
-            is LockResult.Acquired -> locked.value
+
             LockResult.Contended -> {
                 System.err.println("[defender-mcp] Another process is installing an update; the staged update was not applied.")
                 false

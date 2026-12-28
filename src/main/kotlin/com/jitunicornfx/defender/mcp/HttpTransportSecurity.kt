@@ -27,7 +27,7 @@ data class HttpSecurity(
     val allowedOrigins: List<String>,
     /** Requests larger than this (by `Content-Length`) are refused with 413. */
     val maxBodyBytes: Long = DEFAULT_MAX_BODY_BYTES,
-    /** Failed bearer attempts allowed per client address per [authFailureWindowMillis] before 429s. */
+    /** Failed bearer attempts allowed per client address per [authFailureWindowMillis] before 429s; see [MIN_TOKEN_LENGTH]. */
     val maxAuthFailures: Int = DEFAULT_MAX_AUTH_FAILURES,
     val authFailureWindowMillis: Long = DEFAULT_AUTH_FAILURE_WINDOW_MILLIS,
 ) {
@@ -47,6 +47,11 @@ data class HttpSecurity(
          * failure throttle is per client address, so an attacker spreading guesses across addresses is
          * held back only by the token's own entropy; 32 characters is 128 bits as hex, and
          * `openssl rand -hex 32` produces twice that.
+         *
+         * A token at least this long cannot be guessed, so the correct one is accepted even from a
+         * throttled address: clients behind one proxy, NAT or loopback share an address, and somebody
+         * else's bad attempts must not lock them out. Below this length the throttle is what makes
+         * guessing slow, so it applies to every attempt.
          */
         const val MIN_TOKEN_LENGTH = 32
     }
@@ -67,7 +72,7 @@ internal class AuthFailureLimiter(
 
     private val entries = LinkedHashMap<String, Entry>()
 
-    /** True when [client] has exhausted its budget and must be refused before credentials are even checked. */
+    /** True when [client] has exhausted its budget: a wrong token gets 429, and so does a right one that is short enough to guess. */
     @Synchronized
     fun isBlocked(client: String): Boolean {
         val now = clock()
@@ -107,14 +112,17 @@ internal class AuthFailureLimiter(
  *     `localhost`, a loopback address, or an allow-listed origin's host). Defeats DNS rebinding, where
  *     a malicious page resolves its own name to 127.0.0.1 and talks to the local server with a
  *     foreign `Host`.
- *  2. **Origin check** — browsers always send `Origin` on cross-origin requests; unless the origin is
- *     allow-listed the request is refused with 403. Non-browser MCP clients send no `Origin`.
+ *  2. **Origin check** — an `Origin` that is not allow-listed is refused with 403. Browsers omit it on
+ *     `no-cors` GETs (an `<img>` pointing here), so a request whose `Sec-Fetch-Site` says another site
+ *     made it is refused too unless it carries an allow-listed `Origin`. Non-browser MCP clients send
+ *     neither header.
  *  3. **Bearer token** — when configured, every request must carry the exact token; comparison is
  *     constant-time. Startup refuses to bind a non-loopback interface without a token of at least
  *     [HttpSecurity.MIN_TOKEN_LENGTH] characters.
  *  4. **Body size cap** — declared `Content-Length` above the limit is refused with 413.
  *  5. **Brute-force throttle** — after [HttpSecurity.maxAuthFailures] bad tokens from one client
- *     address within the window, further attempts get 429 until the window passes.
+ *     address within the window, further bad ones get 429 until the window passes. The correct token
+ *     still works, unless it is shorter than [HttpSecurity.MIN_TOKEN_LENGTH].
  *  6. **CORS** — default-deny; only the allow-listed origins get CORS headers.
  */
 fun Application.installTransportSecurity(security: HttpSecurity) {
@@ -143,33 +151,40 @@ fun Application.installTransportSecurity(security: HttpSecurity) {
             return@intercept finish()
         }
 
-        request.header(HttpHeaders.Origin)?.let { origin ->
-            val normalized = normalizeOrigin(origin)
-            if (normalized == null || normalized !in allowedOriginSet) {
-                call.respondText("Origin not allowed.", status = HttpStatusCode.Forbidden)
-                return@intercept finish()
-            }
+        val origin = request.header(HttpHeaders.Origin)
+        val originRefused = if (origin != null) {
+            normalizeOrigin(origin) !in allowedOriginSet
+        } else {
+            request.header(SEC_FETCH_SITE)?.trim()?.lowercase() in FOREIGN_FETCH_SITES
+        }
+        if (originRefused) {
+            call.respondText("Origin not allowed.", status = HttpStatusCode.Forbidden)
+            return@intercept finish()
         }
 
         // CORS preflights carry no credentials; let the CORS plugin answer them (only for allowed origins).
-        val isPreflight = request.httpMethod == HttpMethod.Options && request.header(HttpHeaders.Origin) != null
+        val isPreflight = request.httpMethod == HttpMethod.Options && origin != null
 
         security.token?.let { expected ->
             if (!isPreflight) {
                 val client = request.origin.remoteAddress
-                if (limiter.isBlocked(client)) {
+                val blocked = limiter.isBlocked(client)
+                val mayCheck = !blocked || expected.length >= HttpSecurity.MIN_TOKEN_LENGTH
+                val presented = request.header(HttpHeaders.Authorization)?.let(::bearerToken)
+                val authenticated = mayCheck && presented != null && constantTimeEquals(presented, expected)
+                if (blocked && !authenticated) {
                     call.response.header(HttpHeaders.RetryAfter, (security.authFailureWindowMillis / 1000).toString())
                     call.respondText("Too many failed authentication attempts.", status = HttpStatusCode.TooManyRequests)
                     return@intercept finish()
                 }
-                val presented = request.header(HttpHeaders.Authorization)?.let(::bearerToken)
-                if (presented == null || !constantTimeEquals(presented, expected)) {
+                if (!authenticated) {
                     limiter.recordFailure(client)
                     call.response.header(HttpHeaders.WWWAuthenticate, "Bearer realm=\"$SERVER_NAME\"")
                     call.respondText("Unauthorized.", status = HttpStatusCode.Unauthorized)
                     return@intercept finish()
                 }
-                limiter.recordSuccess(client)
+                // A good client sharing the address must not lift the throttle for whoever earned it.
+                if (!blocked) limiter.recordSuccess(client)
             }
         }
 
@@ -201,6 +216,12 @@ fun Application.installTransportSecurity(security: HttpSecurity) {
         allowNonSimpleContentTypes = true
     }
 }
+
+/** Fetch metadata: how the page that made a request relates to this server. Sent by browsers only. */
+private const val SEC_FETCH_SITE = "Sec-Fetch-Site"
+
+/** Values of [SEC_FETCH_SITE] that mean another site's page made the request. */
+private val FOREIGN_FETCH_SITES = setOf("cross-site", "same-site")
 
 /** `scheme://host[:port]` lowercased with default ports stripped, or null if unparseable / wildcard. */
 internal fun normalizeOrigin(origin: String): String? {

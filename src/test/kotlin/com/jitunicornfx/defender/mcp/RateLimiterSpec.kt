@@ -5,6 +5,7 @@ import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.longs.shouldBeGreaterThanOrEqual
+import io.kotest.matchers.longs.shouldBeInRange
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.property.Arb
@@ -14,8 +15,12 @@ import io.kotest.property.checkAll
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicLong
@@ -103,7 +108,7 @@ class RateLimiterSpec : FunSpec({
                 val limiter = SlidingWindowRateLimiter(listOf(RateRule(permits, window)), t.clock, t.sleep)
                 repeat(permits) { limiter.acquire() }
                 t.sleeps.shouldBeEmpty()
-                limiter.acquire()
+                limiter.acquire(maxWaitMillis = window)
                 t.sleeps shouldContainExactly listOf(window)
             }
         }
@@ -122,7 +127,7 @@ class RateLimiterSpec : FunSpec({
             val limiter = SlidingWindowRateLimiter.defenderDefault(t.clock, t.sleep)
             repeat(1_500) { limiter.acquire() }
             t.now.get() shouldBe 14 * 60_000L // 15 batches of 100 separated by 14 one-minute waits
-            limiter.acquire()
+            limiter.acquire(maxWaitMillis = 3_600_000)
             t.now.get() shouldBeGreaterThanOrEqual 3_600_000L
         }
 
@@ -187,6 +192,100 @@ class RateLimiterSpec : FunSpec({
             t.sleeps shouldContainExactly listOf(1_000L, 1_000L, 1_000L)
             t.now.get() shouldBe 3_000
             limiter.recorded() shouldBe 5
+        }
+    }
+
+    context("bounded wait") {
+        test("a wait beyond the maximum is refused at once, with the time left, and takes no permit") {
+            val t = VirtualTime()
+            val limiter = SlidingWindowRateLimiter.defenderDefault(t.clock, t.sleep)
+            repeat(1_500) { limiter.acquire() } // the last batch went out at 14 min
+            t.sleeps.clear()
+            t.now.addAndGet(60_000)
+            val e = shouldThrow<QuotaWaitExceededException> { limiter.acquire() }
+            e.retryAfterMillis shouldBe 45 * 60_000L
+            e.message shouldContain "NOT sent"
+            e.message shouldContain "Retry in 2700 seconds"
+            t.sleeps.shouldBeEmpty()
+            limiter.recorded() shouldBe 1_500
+        }
+
+        test("exactly the maximum wait is still honoured") {
+            val t = VirtualTime()
+            val limiter = SlidingWindowRateLimiter(listOf(RateRule(1, 20_000)), t.clock, t.sleep)
+            limiter.acquire()
+            limiter.acquire(maxWaitMillis = 20_000)
+            shouldThrow<QuotaWaitExceededException> { limiter.acquire(maxWaitMillis = 19_999) }
+        }
+
+        test("a zero maximum still takes a free permit") {
+            SlidingWindowRateLimiter(listOf(RateRule(1, 1_000))).acquire(maxWaitMillis = 0)
+        }
+
+        test("a caller queued behind a waiting one that cannot be served in time is refused at once") {
+            runTest {
+                val limiter = SlidingWindowRateLimiter(listOf(RateRule(1, 60_000)), clock = { currentTime })
+                limiter.acquire()
+                val waiting = launch { limiter.acquire() }
+                runCurrent()
+                shouldThrow<QuotaWaitExceededException> { limiter.acquire(maxWaitMillis = 20_000) }.retryAfterMillis shouldBe 60_000
+                currentTime shouldBe 0
+                waiting.join()
+                currentTime shouldBe 60_000
+            }
+        }
+
+        test("time spent queueing counts towards the maximum, and the limiter stays usable") {
+            runTest {
+                val limiter = SlidingWindowRateLimiter(listOf(RateRule(1, 50_000)), clock = { currentTime })
+                limiter.acquire()
+                val first = launch { limiter.acquire() }
+                runCurrent()
+                // Its turn comes at 50 s and its permit at 100 s: within the maximum counted from its turn, not from its call.
+                shouldThrow<QuotaWaitExceededException> { limiter.acquire(maxWaitMillis = 75_000) }.retryAfterMillis shouldBe 50_000
+                currentTime shouldBe 50_000
+                first.isCompleted shouldBe true
+                limiter.acquire()
+                currentTime shouldBe 100_000
+            }
+        }
+
+        test("a queued caller whose maximum passes on the lock leaves it free for the next one") {
+            runTest {
+                // The sleep overruns what the holder announced, so the queued caller times out on the lock itself.
+                val limiter = SlidingWindowRateLimiter(listOf(RateRule(1, 10_000)), clock = { currentTime }, sleep = { delay(it * 3) })
+                limiter.acquire()
+                val first = launch { limiter.acquire() }
+                runCurrent()
+                shouldThrow<QuotaWaitExceededException> { limiter.acquire(maxWaitMillis = 15_000) }
+                currentTime shouldBe 15_000
+                first.join()
+                currentTime shouldBe 30_000
+                limiter.acquire()
+            }
+        }
+
+        test("a cancelled waiter releases the limiter") {
+            runTest {
+                val limiter = SlidingWindowRateLimiter(listOf(RateRule(1, 60_000)), clock = { currentTime })
+                limiter.acquire()
+                val waiting = launch { limiter.acquire() }
+                runCurrent()
+                waiting.cancelAndJoin()
+                limiter.acquire()
+                currentTime shouldBe 60_000
+            }
+        }
+    }
+
+    context("default clock") {
+        test("the limiter and the action budget measure time on the monotonic clock") {
+            val limiter = SlidingWindowRateLimiter(listOf(RateRule(1, 60_000)))
+            limiter.acquire()
+            // On the wall clock the recorded call would lie decades away from this reading.
+            limiter.waitMillis(System.nanoTime() / 1_000_000) shouldBeInRange 1L..60_000L
+            val elapsed = System.nanoTime() / 1_000_000 - ActionBudget(1).tryAcquire()!!.at
+            elapsed shouldBeInRange 0L..60_000L
         }
     }
 

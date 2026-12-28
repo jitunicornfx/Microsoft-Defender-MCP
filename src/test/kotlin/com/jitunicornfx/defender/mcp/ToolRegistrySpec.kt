@@ -261,6 +261,10 @@ class ToolRegistrySpec : FunSpec({
             info["accessLevel"]!!.jsonPrimitive.content shouldBe "destructive"
             info["stateChangeBudget"]!!.jsonObject["perHour"]!!.jsonPrimitive.int shouldBe 7
             info["stateChangeBudget"]!!.jsonObject["usedThisHour"]!!.jsonPrimitive.int shouldBe 1
+            info["containmentBudget"]!!.jsonObject["perHour"]!!.jsonPrimitive.int shouldBe Config.DEFAULT_MAX_CONTAINMENTS_PER_HOUR
+            info["containmentBudget"]!!.jsonObject["usedThisHour"]!!.jsonPrimitive.int shouldBe 0
+            h.gate.authorize("t", "s", emptyList(), h.approver, containment = true)
+            infoJson(h.call(spec))["containmentBudget"]!!.jsonObject["usedThisHour"]!!.jsonPrimitive.int shouldBe 1
             info["tools"]!!.jsonArray.none { it.jsonObject["needsApproval"]!!.jsonPrimitive.boolean } shouldBe true
         }
 

@@ -466,9 +466,37 @@ class InvestigationToolsSpec : FunSpec({
             result.text() shouldContain ACTION_ID
         }
 
-        test("declined: no API call") {
+        test("declined: the device is looked up, but nothing is collected") {
             val h = harness(outcome = ApprovalOutcome.DECLINED)
-            h.call(tool, "machine_id" to MACHINE_ID, "comment" to "x").failed shouldBe true
+            h.call(tool, "machine_id" to MACHINE_ID, "comment" to "IR case 12").failed shouldBe true
+            h.approver.asked shouldBe 1
+            h.fake.apiRequests.single().request.method shouldBe HttpMethod.Get
+        }
+
+        test("a protected device is collected, but the approver sees its name and protected tag") {
+            val h = harness(
+                Canned(body = """{"computerDnsName":"dc01","machineTags":["Tier0"]}"""),
+                config = DESTRUCTIVE.copy(protectedTags = setOf("tier0")),
+            )
+            h.call(tool, "machine_id" to MACHINE_ID, "comment" to "IR case 12").failed shouldBe false
+            h.approver.lastMessage!! shouldContain "- Device name: \"dc01\""
+            h.approver.lastMessage!! shouldContain "- PROTECTED DEVICE: \"carries the protected tag 'Tier0'\""
+            h.fake.last.path shouldBe "/api/machines/$MACHINE_ID/collectInvestigationPackage"
+        }
+
+        test("a device that cannot be looked up is refused before approval") {
+            val h = harness(Canned(status = HttpStatusCode.NotFound))
+            val result = h.call(tool, "machine_id" to MACHINE_ID, "comment" to "IR case 12")
+            result.failed shouldBe true
+            result.text() shouldContain "before a package collection (HTTP 404)"
+            h.approver.asked shouldBe 0
+            h.fake.apiRequests.none { it.request.method == HttpMethod.Post } shouldBe true
+        }
+
+        test("a comment that explains nothing is refused before any request") {
+            val h = harness()
+            h.call(tool, "machine_id" to MACHINE_ID, "comment" to "x").text() shouldContain "at least 10 characters"
+            h.approver.asked shouldBe 0
             h.fake.recorded.shouldBeEmpty()
         }
 
@@ -483,23 +511,49 @@ class InvestigationToolsSpec : FunSpec({
     context("defender_get_investigation_package_uri") {
         val tool = InvestigationTools.getInvestigationPackageUri
 
+        fun api(action: Canned): FakeDefender = FakeDefender(api = { req ->
+            if (req.url.encodedPath.endsWith("/getPackageUri")) Canned(body = """{"value":"https://blob.example/pkg.zip?sig=abc"}""") else action
+        })
+        fun action(type: String = "CollectInvestigationPackage", status: String = "Succeeded") = Canned(
+            body = """{"type":"$type","status":"$status","computerDnsName":"ws-042","machineId":"$MACHINE_ID",
+                "requestor":"analyst@contoso.com","creationDateTimeUtc":"2026-11-12T10:00:00Z"}""",
+        )
+        fun rig(action: Canned = action(), outcome: ApprovalOutcome = ApprovalOutcome.APPROVED) =
+            ToolHarness(config = DESTRUCTIVE, fake = api(action), approver = FixedApprover(outcome))
+
         test("approved: GET getPackageUri with the lowercased GUID; the link comes back fenced") {
-            val h = harness(Canned(body = """{"value":"https://blob.example/pkg.zip?sig=abc"}"""))
+            val h = rig()
             val result = h.call(tool, "action_id" to ACTION_ID.uppercase())
             result.failed shouldBe false
             h.approver.asked shouldBe 1
             h.approver.lastMessage!! shouldContain "Action: Reveal the download link for investigation package (machine action $ACTION_ID)"
             h.approver.lastMessage!! shouldContain "- Machine action ID (supplied by the AI): \"$ACTION_ID\""
+            listOf("Device name" to "ws-042", "Collected by" to "analyst@contoso.com", "Collected at" to "2026-11-12T10:00:00Z")
+                .forEach { (label, v) -> h.approver.lastMessage!! shouldContain "- $label: \"$v\"" }
             h.fake.last.request.method shouldBe HttpMethod.Get
-            h.fake.last.path shouldBe "/api/machineactions/$ACTION_ID/getPackageUri"
+            h.fake.apiRequests.map { it.path } shouldContainExactly
+                listOf("/api/machineactions/$ACTION_ID", "/api/machineactions/$ACTION_ID/getPackageUri")
             result.text() shouldContain "UNTRUSTED_DEFENDER_DATA"
             h.audit.lines.single() shouldContain "defender_get_investigation_package_uri"
         }
 
-        test("declined: no API call, so no link is revealed") {
-            val h = harness(outcome = ApprovalOutcome.DECLINED)
+        test("declined: the link is never requested") {
+            val h = rig(outcome = ApprovalOutcome.DECLINED)
             h.call(tool, "action_id" to ACTION_ID).failed shouldBe true
-            h.fake.recorded.shouldBeEmpty()
+            h.approver.asked shouldBe 1
+            h.fake.apiRequests.none { it.path.endsWith("getPackageUri") } shouldBe true
+        }
+
+        test("fails closed when the action cannot be looked up, is another type, or has not succeeded") {
+            listOf(
+                Canned(status = HttpStatusCode.NotFound), Canned(body = "garbage"), Canned(body = "{}"),
+                action(type = "LiveResponse"), action(status = "Pending"),
+            ).forEach { canned ->
+                val h = rig(canned)
+                h.call(tool, "action_id" to ACTION_ID).failed shouldBe true
+                h.approver.asked shouldBe 0
+                h.fake.apiRequests.none { it.path.endsWith("getPackageUri") } shouldBe true
+            }
         }
 
         test("a non-GUID action ID is refused before approval") {
@@ -514,7 +568,7 @@ class InvestigationToolsSpec : FunSpec({
         }
 
         test("uses its own 2-per-minute bucket, separate from the general one") {
-            val vc = InvestigationVirtualClock(DESTRUCTIVE, FakeDefender(api = { Canned(body = """{"value":"u"}""") }))
+            val vc = InvestigationVirtualClock(DESTRUCTIVE, api(action()))
             repeat(2) { vc.call(tool, "action_id" to ACTION_ID).failed shouldBe false }
             vc.sleeps.shouldBeEmpty()
             // General-bucket calls are not delayed by the package-URI bucket being full.
@@ -524,7 +578,7 @@ class InvestigationToolsSpec : FunSpec({
             vc.call(tool, "action_id" to ACTION_ID).failed shouldBe false
             vc.sleeps.size shouldBe 1
             vc.sleeps.single() shouldBe 60_000L
-            vc.fake.apiRequests.size shouldBe 8
+            vc.fake.apiRequests.size shouldBe 11 // each link request looks its action up first
         }
     }
 })

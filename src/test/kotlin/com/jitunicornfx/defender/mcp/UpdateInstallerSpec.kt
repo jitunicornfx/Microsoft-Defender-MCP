@@ -517,6 +517,30 @@ class UpdateInstallerSpec : FunSpec({
             squatter.readText() shouldBe "someone else's file"
         }
 
+        test("a newer JAR a sibling server installed meanwhile is never downgraded") {
+            val source = serverJar(File(tempDir, "source.jar"))
+            val target = serverJar(File(tempDir, "installed.jar"), version = "9.10.0")
+            val before = sha256(target)
+            val engine = engineServing(source.readBytes())
+            UpdateInstaller.install(result(assetFor(source)), engine, target) shouldBe
+                UpdateInstaller.Outcome.Installed("9.10.0", target.absolutePath)
+            sha256(target) shouldBe before
+            engine.requestHistory.size shouldBe 0
+        }
+
+        test("a release a sibling server already installed is reported as installed, needing only a restart") {
+            val target = serverJar(File(tempDir, "installed.jar"), marker = "NEW")
+            val engine = engineServing(ByteArray(0))
+            UpdateInstaller.install(result(assetFor(target)), engine, target) shouldBe
+                UpdateInstaller.Outcome.Installed("9.9.9", target.absolutePath)
+            // The process already runs that version, or the JAR reports another one: nothing to restart for.
+            UpdateInstaller.install(result(assetFor(target)).copy(currentVersion = "9.9.9"), engine, target) shouldBe
+                UpdateInstaller.Outcome.Skipped
+            val mislabelled = serverJar(File(tempDir, "old.jar"), version = "0.1.0")
+            UpdateInstaller.install(result(assetFor(mislabelled)), engine, mislabelled) shouldBe UpdateInstaller.Outcome.Skipped
+            engine.requestHistory.size shouldBe 0
+        }
+
         test("a staged install on Windows records the JAR it will replace").config(enabled = IS_WINDOWS) {
             val source = serverJar(File(tempDir, "source.jar"), marker = "NEW")
             val target = serverJar(File(tempDir, "installed.jar"), marker = "OLD")
@@ -780,13 +804,31 @@ class UpdateInstallerSpec : FunSpec({
 
             RandomAccessFile(File(tempDir, target.name + UpdateInstaller.RUNNING_SUFFIX), "rw").use { sibling ->
                 sibling.channel.lock(0, Long.MAX_VALUE, true)
-                UpdateInstaller.installStagedAtShutdown(staged, target, newDigest, originalDigest).shouldBeFalse()
+                UpdateInstaller.installStagedAtShutdown(staged, target, newDigest, originalDigest, soleUseWaitMillis = 200).shouldBeFalse()
                 sha256(target) shouldBe originalDigest
                 staged.exists().shouldBeFalse()
             }
 
             staged.writeBytes(stagedBytes)
             UpdateInstaller.installStagedAtShutdown(staged, target, newDigest, originalDigest).shouldBeTrue()
+            sha256(target) shouldBe newDigest
+        }
+
+        test("waits for a sibling that is exiting at the same time, then applies the stage") {
+            val target = serverJar(File(tempDir, "installed.jar"), marker = "OLD")
+            val staged = serverJar(File(tempDir, "installed.jar.1.new"), marker = "NEW")
+            val newDigest = sha256(staged)
+            val sibling = RandomAccessFile(File(tempDir, target.name + UpdateInstaller.RUNNING_SUFFIX), "rw")
+            sibling.channel.lock(0, Long.MAX_VALUE, true)
+            val exiting = kotlin.concurrent.thread {
+                Thread.sleep(400)
+                sibling.close()
+            }
+            try {
+                UpdateInstaller.installStagedAtShutdown(staged, target, newDigest, sha256(target)).shouldBeTrue()
+            } finally {
+                exiting.join()
+            }
             sha256(target) shouldBe newDigest
         }
 

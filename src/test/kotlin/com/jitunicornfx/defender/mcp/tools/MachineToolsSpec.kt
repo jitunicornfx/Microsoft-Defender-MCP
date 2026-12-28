@@ -3,6 +3,7 @@ package com.jitunicornfx.defender.mcp.tools
 import com.jitunicornfx.defender.mcp.AccessLevel
 import com.jitunicornfx.defender.mcp.ApprovalOutcome
 import com.jitunicornfx.defender.mcp.ConfirmationMode
+import com.jitunicornfx.defender.mcp.JsonCodec
 import com.jitunicornfx.defender.mcp.ToolSpec
 import com.jitunicornfx.defender.mcp.testutil.ACTION_ID
 import com.jitunicornfx.defender.mcp.testutil.Canned
@@ -373,15 +374,23 @@ class MachineToolsSpec : FunSpec({
     }
 
     context("defender_tag_machines_bulk") {
-        test("dedupes IDs case-insensitively and summarises the first five plus a count") {
+        test("dedupes IDs case-insensitively and lists up to twenty devices whole; the rest are counted, and all are audited") {
             val h = harness()
             val list = ids(7)
             val r = h.call(MachineTools.tagMachinesBulk, "machine_ids" to (list + list.first().uppercase()), "tag" to "wave1", "action" to "Add")
             r.failed shouldBe false
             val msg = h.approver.lastMessage!!
             msg shouldContain "Add tag on 7 device(s)"
-            msg shouldContain list.take(5).joinToString(", ") + " (+2 more)"
-            msg shouldNotContain list[5]
+            msg shouldContain "\"${list.joinToString(", ")}\""
+            val big = harness()
+            val many = ids(500)
+            big.call(MachineTools.tagMachinesBulk, "machine_ids" to many, "tag" to "wave1", "action" to "Add").failed shouldBe false
+            big.approver.lastMessage!! shouldContain many.take(20).joinToString(", ") + " (+480 more NOT shown here; the audit log lists all)\""
+            big.approver.lastMessage!! shouldNotContain many[20]
+            val audited = big.audit.lines.single()
+            audited.contains('\n') shouldBe false
+            JsonCodec.compact.parseToJsonElement(audited.substringAfter("AUDIT ")).jsonObject["deviceIds"]!!.jsonArray
+                .map { it.jsonPrimitive.content } shouldContainExactly many
             h.fake.last.path shouldBe "/api/machines/AddOrRemoveTagForMultipleMachines"
             val body = h.fake.last.bodyJson().jsonObject
             body["Value"]!!.jsonPrimitive.content shouldBe "wave1"

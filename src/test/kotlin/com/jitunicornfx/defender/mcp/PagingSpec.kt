@@ -33,6 +33,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.io.IOException
 
 private const val BASE = "https://api.security.microsoft.com"
 private const val MACHINES = "$BASE/api/machines"
@@ -718,6 +719,21 @@ class PagingSpec : FunSpec({
             r3.token().shouldBeNull()
         }
 
+        test("recovery through a page larger than the output budget still follows its fresh link in the same call") {
+            var stale = false
+            val pages = Pages(
+                mutableMapOf(
+                    null to { page(1..3, skipLink(if (stale) "FRESH2" else "TOK2"), pad = if (stale) 2_000 else 0) },
+                    "TOK2" to { ptnf() },
+                    "FRESH2" to { page(4..6) },
+                ),
+            )
+            val h = harness(pages, maxResultChars = 2_000)
+            val first = h.call(MachineTools.listMachines, "top" to 3)
+            stale = true
+            h.call(MachineTools.listMachines, "page_token" to first.token()!!).ids() shouldContainExactly listOf("r4", "r5", "r6")
+        }
+
         test("recovery after a mid-page trim resumes at the exact record") {
             var stale = false
             val pages = Pages(
@@ -892,6 +908,23 @@ class PagingSpec : FunSpec({
             r.text() shouldContain "HTTP 500"
             pages.routes["TOK2"] = { page(4..6) }
             h.call(MachineTools.listMachines, "page_token" to t).ids() shouldContainExactly listOf("r4", "r5", "r6")
+        }
+
+        test("a network failure on a later page keeps the gathered records and gives a retry token") {
+            val pages = threePages()
+            pages.routes["TOK2"] = { throw IOException("reset by evil.example") }
+            val h = harness(pages)
+            val r = h.call(MachineTools.listMachines, "top" to 3, "max_pages" to 3)
+            r.failed shouldBe false
+            r.ids() shouldContainExactly listOf("r1", "r2", "r3")
+            r.text() shouldContain "[Paging stopped early: the next page could not be fetched. The request failed (IOException)."
+            r.text() shouldNotContain "evil.example"
+            // With nothing gathered the failure itself is the result.
+            val retried = h.call(MachineTools.listMachines, "page_token" to r.token()!!)
+            retried.failed shouldBe true
+            retried.text() shouldContain "network error"
+            pages.routes["TOK2"] = { page(4..6) }
+            h.call(MachineTools.listMachines, "page_token" to r.token()!!).ids() shouldContainExactly listOf("r4", "r5", "r6")
         }
 
         test("a non-200 on a later page gives the stop notice plus a retry token") {

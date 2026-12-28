@@ -56,13 +56,24 @@ level.
 - An expiration is required, at most 365 days ahead.
 - Microsoft's per-type action rules are enforced, and retired actions are refused.
 - CIDR, ranges and wildcards are refused.
-- Domains Windows, Defender and Microsoft 365 depend on can't be blocked; a domain indicator also matches every subdomain.
+- Domains Windows, Defender and Microsoft 365 depend on can't be flagged (audit, warn or block), and neither can their
+  subdomains, such as `login.microsoftonline.com`. A domain indicator also matches every subdomain. Hosts that belong to
+  one customer, such as `evil.blob.core.windows.net`, can still be blocked.
+- URLs on sign-in, update, Defender, Graph and mail hosts can't be flagged at all. On other critical hosts the root URL is
+  refused, and a deeper path carries a warning for the approver.
 - Before submitting, the server looks for an existing indicator, so the approver sees whether it creates a new one or
   overwrites an old one.
 
 **File collection:**
 - It uses live response `GetFile` only; the server never pushes files or runs scripts.
-- Credential stores are refused: registry hives, `NTDS.dit`, LSASS dumps, shadow files, SSH keys and key files.
+- Credential stores are refused: registry hives, `NTDS.dit`, LSASS dumps, shadow files, SSH keys and key files, browser
+  profiles on Windows, Linux and macOS, and password files such as `.netrc` and `.git-credentials`.
+
+**Investigation packages:** collecting one needs a comment of at least 10 characters, and the approver sees the device
+and any protected tag. Protected devices are not refused, because collecting evidence doesn't disrupt them.
+
+**After approval,** the server repeats the protected-tag and overwrite checks just before it acts. If something changed
+while the prompt was open, nothing is done.
 
 Offboarding and the rest of live response are deliberately **not** included. See
 [docs/API_GAP_ANALYSIS.md](docs/API_GAP_ANALYSIS.md) for the remaining gaps and the plan.
@@ -80,6 +91,8 @@ Offboarding and the rest of live response are deliberately **not** included. See
 | `Machine.ReadWrite.All` | tagging, device value, update machine |
 | `Machine.Isolate`, `Machine.RestrictExecution`, `Machine.Scan`, `Machine.StopAndQuarantine` | isolate/unisolate, restrict/unrestrict, AV scan, stop and quarantine (cancel needs the permission of the action it cancels) |
 | `File.Read.All` | file information and statistics |
+| `Ip.Read.All` | IP statistics: `defender_get_ip_stats`, IP lookups in `defender_indicator_lookup`, related IPs in `defender_get_alert_entities` |
+| `URL.Read.All` | domain statistics: `defender_get_domain_stats`, domain lookups in `defender_indicator_lookup`, related domains in `defender_get_alert_entities` |
 | `Ti.ReadWrite.All` | custom indicators (Defender has no read-only indicator permission, so even listing needs it; the server's access level is what keeps it read-only) |
 | `Machine.LiveResponse`, `Machine.ReadWrite.All` | file collection and its download link. The device group also needs an automated remediation level |
 | `Machine.CollectForensics` | collect investigation package |
@@ -91,11 +104,27 @@ Offboarding and the rest of live response are deliberately **not** included. See
 ## Build
 
 ```bash
-./gradlew shadowJar
+./gradlew release
 ```
 
-This writes `build/libs/microsoft-defender-mcp-0.4.0-all.jar`. `./gradlew check` runs the kotest suite and
-enforces the JaCoCo coverage gate (90% line, 80% branch). The HTML report is in `build/reports/jacoco/test/html`.
+This runs every check, then writes `build/libs/microsoft-defender-mcp-0.4.1-all.jar` and its `.sha256` file.
+- **Checks only:** `./gradlew check` runs the kotest suite and enforces the JaCoCo coverage gate (90% line, 80% branch).
+  The HTML report is in `build/reports/jacoco/test/html`.
+- **JAR only:** `./gradlew shadowJar` skips the tests. Use it for local work, never for a release.
+
+**Updating a dependency:** Gradle verifies every download against `gradle/verification-metadata.xml`, so refresh the
+checksums after changing a version, and review the diff:
+
+```bash
+./gradlew --write-verification-metadata sha256 check shadowJar
+```
+
+This can miss the `.module` file of a BOM that is already in your Gradle cache. If CI then reports a missing checksum, compare
+the file with Maven Central's published checksum and add the entry by hand.
+
+**Releasing:** set the version in `build.gradle.kts` and `SERVER_VERSION`, then push a `vX.Y.Z` tag. The release workflow
+runs the checks, builds and attests the JAR, and creates a **draft** release. Servers in the field install only
+published releases, so review the draft before publishing it.
 
 ## Configure
 
@@ -155,7 +184,7 @@ DEFENDER_CONTOSO_ACCESS_LEVEL=read-only
 Check the configuration (this acquires a Defender API token and a Microsoft Graph token per tenant, then exits):
 
 ```bash
-java -jar build/libs/microsoft-defender-mcp-0.4.0-all.jar --check
+java -jar build/libs/microsoft-defender-mcp-0.4.1-all.jar --check
 ```
 
 ## Run
@@ -183,7 +212,7 @@ Usage: microsoft-defender-mcp [<options>]
   "mcpServers": {
     "defender": {
       "command": "java",
-      "args": ["-jar", "C:/path/to/microsoft-defender-mcp-0.4.0-all.jar"],
+      "args": ["-jar", "C:/path/to/microsoft-defender-mcp-0.4.1-all.jar"],
       "env": {
         "DEFENDER_TENANT_ID": "…",
         "DEFENDER_CLIENT_ID": "…",
@@ -197,21 +226,29 @@ Usage: microsoft-defender-mcp [<options>]
 ### Streamable HTTP / SSE
 
 ```bash
-DEFENDER_MCP_AUTH_TOKEN=$(openssl rand -hex 32) java -jar microsoft-defender-mcp-0.4.0-all.jar --http --port 3074
+DEFENDER_MCP_AUTH_TOKEN=$(openssl rand -hex 32) java -jar microsoft-defender-mcp-0.4.1-all.jar --http --port 3074
 ```
 
 Streamable HTTP is served at `/mcp` and the legacy HTTP+SSE transport at `/sse`.
+- **Idle sessions:** an `/mcp` session with no request for 30 minutes is closed. The client's next call gets a 404 and it
+  has to initialize again. An open event stream does not count as activity.
+- **Session cap:** at most 32 sessions are live. When the cap is reached, sessions that never initialized are closed first,
+  then the least recently used one with no tool call in flight.
 
 ## Automatic updates
 
 At startup the server checks this repository's latest GitHub release, in the background, so startup never waits on it.
+With `--http` it checks again every 24 hours, or after an hour if GitHub gave no answer.
 - **Installing:** when a newer release publishes `microsoft-defender-mcp-<version>-all.jar` with GitHub's SHA-256
   digest, the server downloads it, verifies the digest and that it really is this server, and replaces the running JAR.
   On Windows the running JAR is locked, so the verified file is staged and swapped in when the server exits.
 - **Restart:** the new version runs after the next restart. Your MCP client gets a notification, and
-  `defender_server_info` reports the update state under `update`.
+  `defender_server_info` reports the update state, and when it was last checked, under `update`.
 - **What it never does:** it never sends Defender credentials to GitHub, never downgrades, never installs prereleases,
   and only downloads from GitHub's own hosts.
+- **What it can't protect against:** the digest comes from the same GitHub release as the JAR. Someone who takes over the
+  repository or a maintainer's account could publish a release that passes every check and is installed automatically.
+  If you can't accept that, turn off automatic installation and update by hand.
 - **Opting out:** `DEFENDER_DISABLE_AUTO_UPDATE=1` (or `--no-auto-update`) keeps the notice but never installs.
   `DEFENDER_DISABLE_UPDATE_CHECK=1` (or `--no-update-check`) makes no GitHub call at all.
 
@@ -228,5 +265,9 @@ At startup the server checks this repository's latest GitHub release, in the bac
   several links in one call. A page trimmed to fit the output budget resumes at the exact next record. If the API
   rejects a page token with `DirectoryPageTokenNotFoundException`, the server re-reads the last successful page once,
   skips the records already returned and continues. If that also fails, it asks for the listing to be restarted.
-- **Retries:** a 429 is retried after `Retry-After`, up to a cap. Transient 5xx errors are retried
-  only for reads. A 401 refreshes the token once.
+- **Waiting for quota** is bounded. A read waits at most 75 seconds and a state-changing request at most 20. Beyond that
+  the call fails, says nothing was sent, and says when to retry.
+- **Retries:** a 429 is retried after `Retry-After`, up to a cap; if it is returned instead, the result says how long to
+  wait. Transient 5xx errors and dropped connections are retried only for reads. Timeouts are never retried. A 401
+  refreshes the token once. If a state-changing request may have been sent but got no clear answer, the result says the
+  outcome is unknown and to check before repeating it.

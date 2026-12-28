@@ -44,6 +44,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.time.Instant
@@ -206,7 +207,7 @@ class ActionGateSpec : FunSpec({
             g.authorize("t", "s", DETAILS, FixedApprover(ApprovalOutcome.DECLINED)).shouldNotBeNull().failed shouldBe true
         }
 
-        test("audit details are scrubbed of invisible/control characters and clipped to 500 chars") {
+        test("audit details are scrubbed of invisible/control characters and clipped with a marker") {
             val audit = ListAudit()
             val g = gate(audit = audit)
             val sneaky = "ok​‮hidden\u0007" + "x".repeat(1_000)
@@ -216,7 +217,8 @@ class ActionGateSpec : FunSpec({
             raw shouldNotContain "‮"
             val comment = parseAudit(raw)["details"]!!.jsonObject.str("comment")
             comment shouldStartWith "okhidden"
-            comment.length shouldBe 500
+            comment.substringBefore("...").length shouldBe ActionGate.MAX_DETAIL
+            comment shouldContain "... [8 more characters not shown]"
             comment.any { it == '​' || it == '‮' || it == '\u0007' } shouldBe false
         }
 
@@ -258,10 +260,21 @@ class ActionGateSpec : FunSpec({
             msg shouldNotContain "⁦"
         }
 
-        test("long values are clipped to 500 characters") {
-            val msg = ActionGate.approvalMessage("s", listOf("c" to "y".repeat(2_000)))
-            msg shouldContain "\"" + "y".repeat(500) + "\"\n"
-            msg shouldNotContain "y".repeat(501)
+        test("a value of the longest accepted comment length is shown whole; anything longer says how much is hidden") {
+            val whole = "y".repeat(Validators.MAX_COMMENT_LENGTH)
+            ActionGate.approvalMessage("s", listOf("c" to whole)) shouldContain "\"$whole\"\n"
+            val msg = ActionGate.approvalMessage("s", listOf("c" to whole + "zzz"))
+            msg shouldContain "\"$whole... [3 more characters not shown]\"\n"
+            msg shouldNotContain "z"
+        }
+
+        test("audit lists are recorded whole, on one line") {
+            val audit = ListAudit()
+            val ids = (1..500).map { "device-$it" } + "a\nb"
+            gate(audit = audit).authorize("t", "s", emptyList(), FixedApprover(), auditLists = mapOf("deviceIds" to ids))
+            val raw = audit.lines.single()
+            raw.contains('\n') shouldBe false
+            parseAudit(raw)["deviceIds"]!!.jsonArray.map { it.jsonPrimitive.content } shouldBe ids
         }
 
         test("no details still yields a complete message") {
@@ -282,7 +295,7 @@ class ActionGateSpec : FunSpec({
                 line.endsWith("\"") shouldBe true
                 Validators.INVISIBLE.containsMatchIn(line) shouldBe false
                 line.none { it.isISOControl() } shouldBe true
-                (line.length - "- v (supplied by the AI): \"\"".length) shouldBe minOf(PromptShield.scrub(value).length, 500)
+                (line.length - "- v (supplied by the AI): \"\"".length) shouldBe PromptShield.scrub(value).length
             }
         }
 

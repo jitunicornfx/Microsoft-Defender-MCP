@@ -24,6 +24,9 @@ object MachineTools {
     )
     val ACTION_FILTER_FIELDS = setOf("id", "status", "machineId", "type", "requestor", "creationDateTimeUtc")
     val DEVICE_VALUES = listOf("Normal", "Low", "High")
+
+    /** Device IDs listed in a bulk approval prompt; the audit line always has every one. */
+    const val PROMPT_DEVICES = 20
     val TAG_ACTIONS = listOf("Add", "Remove")
     val HEALTH = listOf("Active", "Inactive", "ImpairedCommunication", "NoSensorData", "NoSensorDataImpairedCommunication", "Unknown")
     val RISK = listOf("None", "Informational", "Low", "Medium", "High")
@@ -157,8 +160,8 @@ object MachineTools {
         val id = Validators.machineId(args.string("machine_id"))
         val tag = Validators.tag(args.string("tag"))
         val action = args.enum("action", TAG_ACTIONS)
-        refuseProtectedTagRemoval(action, tag)?.let { return@tool it }
-        authorize("$action tag on device $id", listOf("Device ID" to id, "Tag" to tag))?.let { return@tool it }
+        refuseProtectedTagRemoval(action, tag, id)?.let { return@tool it }
+        authorize("$action tag on device $id" + protectedTagNotice(action, listOf(tag)), listOf("Device ID" to id, "Tag" to tag))?.let { return@tool it }
         render(client.request(HttpMethod.Post, "/api/machines/${seg(id)}/tags", body = jsonOf("Value" to tag, "Action" to action)))
     }
 
@@ -180,10 +183,15 @@ object MachineTools {
         require(ids.isNotEmpty()) { "machine_ids must list at least one device." }
         val tag = Validators.tag(args.string("tag"))
         val action = args.enum("action", TAG_ACTIONS)
-        refuseProtectedTagRemoval(action, tag)?.let { return@tool it }
+        refuseProtectedTagRemoval(action, tag, "${ids.size} device(s)")?.let { return@tool it }
         authorize(
-            "$action tag on ${ids.size} device(s)",
-            listOf("Tag" to tag, "Devices" to ids.take(5).joinToString(", ") + if (ids.size > 5) " (+${ids.size - 5} more)" else ""),
+            "$action tag on ${ids.size} device(s)" + protectedTagNotice(action, listOf(tag)),
+            listOf(
+                "Tag" to tag,
+                "Devices" to ids.take(PROMPT_DEVICES).joinToString(", ") +
+                    if (ids.size > PROMPT_DEVICES) " (+${ids.size - PROMPT_DEVICES} more NOT shown here; the audit log lists all)" else "",
+            ),
+            auditLists = mapOf("deviceIds" to ids),
         )?.let { return@tool it }
         render(
             client.request(
@@ -229,23 +237,36 @@ object MachineTools {
         val tags = args.optStringList("machine_tags", 100)?.map { Validators.tag(it, "machine_tags") }?.distinct()
         val value = args.optEnum("device_value", DEVICE_VALUES)
         require(tags != null || value != null) { "Provide machine_tags and/or device_value." }
+        var removed: List<String> = emptyList()
         if (tags != null && ctx.config.normalizedProtectedTags.isNotEmpty()) {
             // machine_tags REPLACES the tag set: refuse a set that would drop a protected tag the device carries.
             val current = currentTags(id) ?: return@tool errorResult(
                 "Refused: protected tags are configured and the device's current tags could not be read, so replacing its tag " +
                     "set might remove one. Nothing was changed.",
             )
-            val dropped = current.filter { ctx.config.isProtectedTag(it) && tags.none { t -> t.trim().equals(it.trim(), ignoreCase = true) } }
-            if (dropped.isNotEmpty()) return@tool protectedTagRefusal()
+            if (dropsProtectedTag(current, tags)) return@tool protectedTagRefusal(id)
+            removed = missingFrom(current, tags)
         }
         authorize(
-            "Update device $id" + (tags?.let { " (replace all tags with ${it.size} tag(s))" } ?: "") + (value?.let { " (device value $it)" } ?: ""),
+            "Update device $id" + (tags?.let { " (replace all tags with ${it.size} tag(s))" } ?: "") + (value?.let { " (device value $it)" } ?: "") +
+                protectedTagNotice("Add", tags.orEmpty()),
             buildList {
                 add("Device ID" to id)
                 tags?.let { add("New tag set" to it.joinToString(", ").ifEmpty { "(no tags)" }) }
                 value?.let { add("Device value" to it) }
             },
+            facts = if (removed.isEmpty()) emptyList() else listOf("Current tags that will be REMOVED" to removed.joinToString(", ")),
+            auditLists = tags?.let { mapOf("newTags" to it) }.orEmpty(),
         )?.let { return@tool it }
+        if (tags != null && approvalTookTime && ctx.config.normalizedProtectedTags.isNotEmpty()) {
+            // A protected tag may have been added while the prompt was open.
+            val current = recheck { currentTags(id) }
+            if (current == null) {
+                recordRefusal("refused_recheck_failed", "Approved tag replacement refused: device $id could not be re-checked", listOf("Device ID" to id))
+                return@tool errorResult("Refused: the device's tags could not be re-checked after approval, so nothing was changed.")
+            }
+            if (dropsProtectedTag(current, tags)) return@tool protectedTagRefusal(id)
+        }
         render(
             client.request(
                 HttpMethod.Patch,
@@ -292,11 +313,25 @@ object MachineTools {
      * Protected tags (DEFENDER_PROTECTED_TAGS) shield devices from containment, so removing one would silently
      * re-enable it. This server never removes them; a human does that in the Defender portal.
      */
-    private fun ToolCall.refuseProtectedTagRemoval(action: String, tag: String): CallToolResult? =
-        if (action == "Remove" && ctx.config.isProtectedTag(tag)) protectedTagRefusal() else null
+    private fun ToolCall.refuseProtectedTagRemoval(action: String, tag: String, target: String): CallToolResult? =
+        if (action == "Remove" && ctx.config.isProtectedTag(tag)) protectedTagRefusal(target) else null
 
-    private fun ToolCall.protectedTagRefusal(): CallToolResult {
-        ctx.gate.recordRefusal(spec.name, "refused_protected_tag_removal", "Removal of a protected tag refused", emptyList())
+    /** Adding a protected tag is allowed, but the approver must know that it shields the device from this server. */
+    private fun ToolCall.protectedTagNotice(action: String, tags: List<String>): String =
+        if (action == "Add" && tags.any { ctx.config.isProtectedTag(it) }) {
+            " - PROTECTED TAG: this server will no longer contain or collect files from a device carrying it, and cannot remove it"
+        } else {
+            ""
+        }
+
+    private fun missingFrom(current: List<String>, tags: List<String>): List<String> =
+        current.filter { tags.none { t -> t.trim().equals(it.trim(), ignoreCase = true) } }
+
+    private fun ToolCall.dropsProtectedTag(current: List<String>, tags: List<String>): Boolean =
+        missingFrom(current, tags).any { ctx.config.isProtectedTag(it) }
+
+    private fun ToolCall.protectedTagRefusal(target: String): CallToolResult {
+        recordRefusal("refused_protected_tag_removal", "Removal of a protected tag refused", listOf("Target" to target))
         return errorResult(
             "Refused: that tag is listed in ${com.jitunicornfx.defender.mcp.Config.ENV_PROTECTED_TAGS} and protects devices from " +
                 "containment actions. This server never removes protected tags; a human can do so in the Defender portal. Nothing was changed.",

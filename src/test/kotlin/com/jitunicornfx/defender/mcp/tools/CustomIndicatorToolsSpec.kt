@@ -20,6 +20,7 @@ import com.jitunicornfx.defender.mcp.testutil.failed
 import com.jitunicornfx.defender.mcp.testutil.jsonArgs
 import com.jitunicornfx.defender.mcp.testutil.testConfig
 import com.jitunicornfx.defender.mcp.testutil.text
+import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.datatest.withData
 import io.kotest.matchers.collections.shouldBeEmpty
@@ -247,10 +248,12 @@ class CustomIndicatorToolsSpec : FunSpec({
                 ),
             )
             res.failed shouldBe false
-            r.gets shouldHaveSize 1
-            r.gets.single().path shouldBe "/api/indicators"
-            r.gets.single().param("\$filter") shouldBe "indicatorValue eq '$SHA256'"
-            r.gets.single().param("\$top") shouldBe CustomIndicatorTools.EXISTING_PAGE.toString()
+            r.gets shouldHaveSize 2 // before the prompt, and again after approval
+            r.gets.forEach {
+                it.path shouldBe "/api/indicators"
+                it.param("\$filter") shouldBe "indicatorValue eq '$SHA256'"
+                it.param("\$top") shouldBe CustomIndicatorTools.EXISTING_PAGE.toString()
+            }
             r.writes shouldHaveSize 1
             val post = r.writes.single()
             post.request.method shouldBe HttpMethod.Post
@@ -272,6 +275,12 @@ class CustomIndicatorToolsSpec : FunSpec({
             body["generateAlert"]!!.jsonPrimitive.boolean shouldBe true // forced for Audit
             r.approver.asked shouldBe 1
             r.message shouldContain "Action: AUDIT FileSha256 indicator for '$SHA256' (scope: Finance, SOC lab; expires ${iso(exp)})"
+            // Everything that is sent is shown and audited.
+            val audited = r.audit.lines.single()
+            mapOf("Recommended actions" to "Isolate and reimage", "Severity" to "High", "Generate alert" to "true").forEach { (label, v) ->
+                r.message shouldContain "- $label (supplied by the AI): \"$v\""
+                audited shouldContain "\"$label\":\"$v\""
+            }
             r.message shouldContain "- Existing FileSha256 indicator: \"none: this creates a new indicator\""
             r.message shouldNotContain "OVERWRITE the existing"
             r.message shouldNotContain "URL host"
@@ -686,12 +695,19 @@ class CustomIndicatorToolsSpec : FunSpec({
             }
         }
 
-        test("parents of critical domains are critical; subdomains and look-alikes are not") {
+        test("parents and first-party subdomains are critical; one customer's content host and look-alikes are not") {
             CustomIndicatorTools.isCriticalDomain("com") shouldBe true
             CustomIndicatorTools.isCriticalDomain("net") shouldBe true
             CustomIndicatorTools.isCriticalDomain("microsoft.com") shouldBe true
-            CustomIndicatorTools.isCriticalDomain("core.windows.net") shouldBe false
-            CustomIndicatorTools.isCriticalDomain("evil.blob.core.windows.net") shouldBe false
+            listOf(
+                "core.windows.net", "blob.core.windows.net", "web.core.windows.net", "z13.web.core.windows.net", "azurewebsites.net.windows.net",
+                "login.microsoftonline.com", "graph.microsoft.com", "update.microsoft.com", "outlook.office365.com", "cloudapp.azure.com",
+                "eastus.cloudapp.azure.com",
+            ).forEach { withClue(it) { CustomIndicatorTools.isCriticalDomain(it) shouldBe true } }
+            listOf(
+                "evil.blob.core.windows.net", "evil.file.core.windows.net", "evil.z13.web.core.windows.net", "evil.azurewebsites.net",
+                "evil.azureedge.net", "evil.eastus.cloudapp.azure.com", "evil.sharepoint.com",
+            ).forEach { withClue(it) { CustomIndicatorTools.isCriticalDomain(it) shouldBe false } }
             CustomIndicatorTools.isCriticalDomain("notmicrosoft.com") shouldBe false
             CustomIndicatorTools.isCriticalDomain("microsoft.com.evil.example") shouldBe false
             CustomIndicatorTools.isCriticalDomain("org") shouldBe false
@@ -705,7 +721,7 @@ class CustomIndicatorToolsSpec : FunSpec({
             }
         }
 
-        test("a subdomain of a critical domain can be blocked (attacker-hosted storage)") {
+        test("a customer-content subdomain of a critical domain can be blocked (attacker-hosted storage)") {
             val r = IocRig()
             r.submit(value = "evil.blob.core.windows.net", type = "DomainName", action = "Block").failed shouldBe false
             r.writes.single().body()["indicatorValue"]!!.jsonPrimitive.content shouldBe "evil.blob.core.windows.net"
@@ -718,10 +734,31 @@ class CustomIndicatorToolsSpec : FunSpec({
             r.writes shouldHaveSize 1
         }
 
-        test("a URL on a critical domain is allowed (it is narrow)") {
+        test("a URL with a specific path on a critical domain is allowed (it is narrow), with a warning") {
             val r = IocRig()
             r.submit(value = "https://microsoft.com/evil-redirect", type = "Url", action = "Block").failed shouldBe false
             r.writes shouldHaveSize 1
+            r.message shouldContain "- WARNING: \"microsoft.com is a Microsoft or PKI host"
+        }
+
+        withData(
+            nameFn = { "refuses the critical URL $it" },
+            "https://login.microsoftonline.com/", "https://login.microsoftonline.com", "https://LOGIN.microsoftonline.com./?x=1",
+            "https://login.microsoftonline.com/common/oauth2", "https://www.microsoft.com/", "https://www.office.com//", "http://microsoft.com/%2e",
+            "https://core.windows.net/", "https://graph.microsoft.com:443/v1.0",
+        ) { url ->
+            val r = IocRig()
+            val res = r.submit(value = url, type = "Url", action = "Block")
+            res.failed shouldBe true
+            res.text() shouldContain "Windows, Defender or Microsoft 365 depend on"
+            r.approver.asked shouldBe 0
+            r.assertNothingSent()
+        }
+
+        test("the root URL of a customer-content host can be blocked") {
+            val r = IocRig()
+            r.submit(value = "https://evil.azurewebsites.net/", type = "Url", action = "Block").failed shouldBe false
+            r.message shouldNotContain "WARNING"
         }
     }
 
@@ -878,6 +915,27 @@ class CustomIndicatorToolsSpec : FunSpec({
             r.lookup = { Canned(body = found) }
             r.delete().text() shouldContain "not permitted"
             r.assertNothingSent()
+        }
+    }
+
+    context("defender_submit_indicator: existing indicators are re-checked after approval") {
+        val audit = """{"id":"9","indicatorType":"FileSha256","action":"Audit"}"""
+        withData(
+            nameFn = { it.first },
+            Triple("one was created", EMPTY_LOOKUP, Canned(body = """{"value":[{"id":"9","indicatorType":"FileSha256","action":"Block"}]}""")),
+            Triple("its action changed", """{"value":[$audit]}""", Canned(body = """{"value":[${audit.replace("Audit", "Block")}]}""")),
+            Triple("it was replaced", """{"value":[$audit]}""", Canned(body = """{"value":[${audit.replace("\"9\"", "\"10\"")}]}""")),
+            Triple("the lookup fails", EMPTY_LOOKUP, Canned(HttpStatusCode.Forbidden, "{}")),
+        ) { (_, before, after) ->
+            val r = IocRig(access = AccessLevel.WRITE)
+            r.lookup = { if (r.approver.asked == 0) Canned(body = before) else after }
+            val res = r.submit()
+            res.failed shouldBe true
+            res.text() shouldContain "Nothing was changed"
+            r.approver.asked shouldBe 1
+            r.writes.shouldBeEmpty()
+            r.audit.lines shouldHaveSize 2
+            r.audit.lines.last() shouldContain "\"outcome\":\"refused_"
         }
     }
 })

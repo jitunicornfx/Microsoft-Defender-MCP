@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import java.io.IOException
 import java.net.URI
 import java.security.SecureRandom
 import java.util.Base64
@@ -198,7 +199,21 @@ class Pager(
         // Stop following links once more text is in hand than one result can show: the rest would be
         // parsed only to be thrown away (and fetched again on the next call).
         while (cursor != null && pages < maxPages && gatheredChars <= renderer.maxChars) {
-            val response = client.getAbsolute(cursor.link)
+            val response = try {
+                client.getAbsolute(cursor.link)
+            } catch (e: Exception) {
+                // Keep what was already gathered; with nothing gathered, the failure is the result.
+                val reason = when (e) {
+                    is QuotaWaitExceededException -> e.message
+                    is TokenAcquisitionException -> "Authentication failed."
+                    is IOException -> "The request failed (${e::class.simpleName})."
+                    else -> throw e
+                }
+                if (segments.all { it.records.isEmpty() }) throw e
+                stopNotice = "[Paging stopped early: the next page could not be fetched. $reason The records above are valid; " +
+                    "call again with the page_token below to retry that page.]"
+                break
+            }
             if (!response.ok) {
                 // Only a request that used a page link can have a stale page token; a first request's error is shown as is.
                 if (isPageTokenNotFound(response) && (pageToken != null || cursor.fallback != null || recovered)) {
@@ -250,8 +265,11 @@ class Pager(
             val carry = (current.offset - records.size).coerceAtLeast(0)
             val skippedWholePage = current.offset >= records.size && records.isNotEmpty()
             segments += Segment(current, records.drop(current.offset))
-            gatheredChars += response.text.length
-            if (!(skippedWholePage && next != null)) pages++
+            // A re-read page that added nothing uses up neither budget, so its fresh link is still followed.
+            if (!(skippedWholePage && next != null)) {
+                pages++
+                gatheredChars += response.text.length
+            }
             // The page just read is the last known-good link: re-reading it in full and skipping all of its
             // records is how a later invalid page token is recovered from.
             val goodPoint = current.copy(offset = records.size, fallback = null)

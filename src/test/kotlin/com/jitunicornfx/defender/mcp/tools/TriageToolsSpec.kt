@@ -139,6 +139,15 @@ class TriageToolsSpec : FunSpec({
             fake.apiRequests.none { it.request.url.host.contains("evil") } shouldBe true
         }
 
+        test("a rate-limited section says how long to wait, whether Defender or the local limiter refused it") {
+            val fake = FakeDefender(api = { Canned(status = HttpStatusCode.TooManyRequests, headers = mapOf("Retry-After" to "300")) })
+            TriageTools.fanOut(fake.client(), sections(1), 5)["s1"]!!.error() shouldContain "Retry after 300 seconds."
+
+            val client = DefenderClient(testConfig(), FakeDefender().engine, clock = { 0 }, sleep = {}, maxQuotaWaitMillis = 1_000)
+            repeat(100) { client.get("/api/x") }
+            TriageTools.fanOut(client, sections(1), 5)["s1"]!!.error() shouldContain "NOT sent. Retry in 60 seconds."
+        }
+
         test("query parameters of a section are sent") {
             val fake = FakeDefender()
             TriageTools.fanOut(fake.client(), listOf(TriageTools.Section("a", "/api/x", listOf("k" to "v w"))), 5)
@@ -196,6 +205,17 @@ class TriageToolsSpec : FunSpec({
             capped["note"]!!.jsonPrimitive.content shouldContain "first 2 items"
         }
 
+        test("a list with a next page says so even when short, without exposing the link") {
+            val list = JsonArray((1..3).map(::JsonPrimitive))
+            val obj = JsonObject(mapOf("value" to list, "@odata.nextLink" to JsonPrimitive("https://evil.example/next")))
+            listOf(5 to 3, 2 to 2).forEach { (max, shown) ->
+                val out = TriageTools.capLists(obj, max).jsonObject
+                out["items"]!!.jsonArray shouldHaveSize shown
+                out["note"]!!.jsonPrimitive.content shouldContain "Only $shown items are shown and more exist"
+                out.toString() shouldNotContain "evil"
+            }
+        }
+
         test("property: never more than maxItems items survive") {
             checkAll(Arb.int(0, 60), Arb.int(1, 40)) { size, max ->
                 val list = JsonArray((0 until size).map(::JsonPrimitive))
@@ -231,7 +251,7 @@ class TriageToolsSpec : FunSpec({
             )
             val actions = fake.apiRequests.single { it.path == "/api/machineactions" }.request.url.parameters
             actions["\$filter"] shouldBe "machineId eq '$MACHINE_ID'"
-            actions["\$top"] shouldBe "2"
+            actions["\$top"] shouldBe "3"
             val text = r.text()
             text shouldContain "WARNING: 1 string value"
             val tree = fencedJson(text)
@@ -244,7 +264,29 @@ class TriageToolsSpec : FunSpec({
         test("default max_items is 25") {
             val h = ToolHarness()
             h.call(TriageTools.machineTriage, "machine_id" to MACHINE_ID).failed shouldBe false
-            h.fake.apiRequests.single { it.path == "/api/machineactions" }.request.url.parameters["\$top"] shouldBe "25"
+            h.fake.apiRequests.single { it.path == "/api/machineactions" }.request.url.parameters["\$top"] shouldBe "26"
+        }
+
+        test("more actions than max_items are cut with a note, not presented as the full history") {
+            fun triage(actions: Int) = FakeDefender(
+                api = { req ->
+                    val n = if (req.url.encodedPath == "/api/machineactions") actions else 0
+                    Canned(body = (1..n).joinToString(",", """{"value":[""", "]}") { """{"id":"a$it"}""" })
+                },
+            )
+            suspend fun recentActions(count: Int) =
+                fencedJson(ToolHarness(fake = triage(count)).call(TriageTools.machineTriage, "machine_id" to MACHINE_ID, "max_items" to 2).text())["recentActions"]!!
+            val cut = recentActions(3).jsonObject
+            cut["items"]!!.jsonArray shouldHaveSize 2
+            cut["note"]!!.jsonPrimitive.content shouldContain "more exist"
+            // One probe record was seen, not a total.
+            cut.containsKey("totalReturned") shouldBe false
+            recentActions(2).jsonArray shouldHaveSize 2
+        }
+
+        test("the description does not promise that the actions are the most recent") {
+            TriageTools.machineTriage.description shouldNotContain "recent machine actions"
+            TriageTools.machineTriage.description shouldContain "not necessarily the most recent"
         }
 
         withData(

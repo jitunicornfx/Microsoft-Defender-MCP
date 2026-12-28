@@ -8,6 +8,7 @@ import com.jitunicornfx.defender.mcp.Validators
 import com.jitunicornfx.defender.mcp.errorResult
 import com.jitunicornfx.defender.mcp.tool
 import com.jitunicornfx.defender.mcp.tools.ResponseTools.machinePreview
+import com.jitunicornfx.defender.mcp.tools.ResponseTools.recheckProtection
 import io.ktor.http.HttpMethod
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -36,6 +37,9 @@ object FileCollectionTools {
 
     /** macOS: /etc, /var and /tmp are symlinks into /private. */
     private val PRIVATE_ALIAS = Regex("^/private(?=/(etc|var|tmp)/)")
+
+    /** macOS: the data volume, where /private, /Users and /Library really live, is also mounted here. */
+    private val DATA_VOLUME = Regex("^/system/volumes/data(?=/)")
     private val FORBIDDEN_CHARS = setOf('*', '?', '"', '<', '>', '|', '%', '$')
 
     /** Windows credential and secret stores, matched on the canonical lowercased path (`\` separators). */
@@ -44,7 +48,8 @@ object FileCollectionTools {
         Regex("\\\\(repair|regback)\\\\"),
         Regex("\\\\ntds\\\\|ntds\\.dit$"),
         Regex("\\\\microsoft\\\\(protect|credentials|crypto|vault)\\\\"), // DPAPI master keys, credential manager, vaults
-        Regex("\\\\(google\\\\chrome|microsoft\\\\edge|bravesoftware\\\\brave-browser)\\\\user data\\\\"),
+        Regex("\\\\(google\\\\chrome[^\\\\]*|microsoft\\\\edge[^\\\\]*|bravesoftware\\\\brave-browser[^\\\\]*|chromium|vivaldi)\\\\user data\\\\"),
+        Regex("\\\\opera software\\\\"),
         Regex("\\\\mozilla\\\\firefox\\\\profiles\\\\"),
         Regex("\\\\(ntuser|usrclass)\\.dat($|\\.)"),
         Regex("\\\\panther\\\\|\\\\sysprep\\\\|unattend(ed)?\\.xml$|sysprep\\.(xml|inf)$"),
@@ -53,12 +58,13 @@ object FileCollectionTools {
         Regex("\\.(dmp|vhd|vhdx|vmrs|vmem|vmsn|avhdx)$"),
         Regex("\\\\\\.(ssh|aws|azure|kube|docker|gnupg)\\\\"),
         Regex("\\.(kdbx|pfx|p12|pem|key|keytab|ppk|jks|keystore)$"),
+        Regex("\\\\([._]netrc|\\.git-credentials|\\.pgpass|pgpass\\.conf)$"), // plaintext password files, on any OS
     )
 
     /** POSIX credential and secret stores, matched on the canonical path. */
     private val POSIX_DENIED = listOf(
         Regex("^/proc/"),
-        Regex("^/root/"),
+        Regex("^/root/|^/var/root/"), // /var/root: root's home on macOS
         Regex("^/etc/(shadow|gshadow|sudoers|master\\.passwd|security/opasswd)-?$"), // incl. shadow-utils backups (shadow-)
         Regex("^/etc/sudoers\\.d/"),
         Regex("^/etc/ssl/private/"),
@@ -66,6 +72,13 @@ object FileCollectionTools {
         Regex("^/var/lib/(sss|samba/private)/"),
         Regex("^/var/db/(dslocal|shadow)/"), // macOS directory services and password hashes
         Regex("/library/keychains/", RegexOption.IGNORE_CASE),
+        // Browser profiles: Linux (including snap and flatpak, which nest the same folders) and macOS.
+        Regex("/\\.?config/(google-chrome[^/]*|chromium|microsoft-edge[^/]*|bravesoftware|vivaldi[^/]*|opera[^/]*)/"),
+        Regex("/snap/chromium/[^/]+/(\\.config/)?chromium/"),
+        Regex("/(\\.mozilla|\\.?config/mozilla)/firefox/"),
+        Regex("/library/application support/(google/chrome[^/]*|chromium|microsoft edge[^/]*|bravesoftware|firefox|vivaldi|com\\.operasoftware\\.[^/]+)/"),
+        Regex("/library/(containers/com\\.apple\\.safari/data/library/)?cookies/"),
+        Regex("/\\.config/git/credentials$"),
         Regex("/\\.(ssh|aws|azure|kube|docker|gnupg|password-store)/"),
         Regex("\\.(kdbx|pfx|p12|pem|key|keytab|ppk|jks|keystore)$"),
     )
@@ -101,7 +114,7 @@ object FileCollectionTools {
                 // Match case-insensitively (macOS file systems are case-insensitive), with macOS's /private aliases
                 // folded (/private/etc is /etc), and also against the Windows deny-list: Windows resolves a '/'-rooted
                 // path on the system drive, so the same text must be safe in both readings.
-                val canonical = p.lowercase().replaceFirst(PRIVATE_ALIAS, "")
+                val canonical = p.lowercase().replaceFirst(DATA_VOLUME, "").replaceFirst(PRIVATE_ALIAS, "")
                 require(POSIX_DENIED.none { it.containsMatchIn(canonical) }) { DENIED_MESSAGE }
                 val asWindows = "c:" + canonical.replace('/', '\\')
                 require(WINDOWS_DENIED.none { it.containsMatchIn(asWindows) }) { DENIED_MESSAGE }
@@ -112,7 +125,7 @@ object FileCollectionTools {
 
     private const val DENIED_MESSAGE =
         "path names a credential or secret store (registry hives, NTDS, DPAPI/credential stores, browser profiles, memory or " +
-            "disk images, keys, shadow files, /proc, /root, keychains), which this server never collects. Use the Defender portal if it is truly needed."
+            "disk images, keys, password files, shadow files, /proc, /root, keychains), which this server never collects. Use the Defender portal if it is truly needed."
 
     /** Path style for a device, from the OS fact its preview reported; Windows unless clearly not. */
     internal fun styleFor(facts: List<Pair<String, String>>): PathStyle {
@@ -150,7 +163,7 @@ object FileCollectionTools {
         precheck(rawPath)
         val comment = Validators.comment(args.string("comment"))
         require(comment.length >= MIN_COMMENT) { "comment must explain the collection in at least $MIN_COMMENT characters." }
-        val preview = machinePreview(id, enforce = true)
+        val preview = machinePreview(id, enforce = true, purpose = "file collection")
         if (preview is ResponseTools.Preview.Refused) return@tool preview.result
         val facts = (preview as ResponseTools.Preview.Ready).facts
         // The device's own OS decides which spelling rules apply: a '/'-rooted path on Windows resolves on the system drive.
@@ -160,6 +173,7 @@ object FileCollectionTools {
             listOf("Device ID" to id, "Path" to path, "Comment" to comment),
             facts = facts,
         )?.let { return@tool it }
+        recheckProtection(id)?.let { return@tool it }
         val command = jsonOf(
             "type" to "GetFile",
             "params" to JsonArray(listOf(jsonOf("key" to "Path", "value" to path))),

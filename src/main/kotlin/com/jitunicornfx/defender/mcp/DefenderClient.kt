@@ -4,6 +4,9 @@ import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
 import io.ktor.client.engine.HttpClientEngine
 import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.engine.okhttp.OkHttpConfig
+import io.ktor.client.network.sockets.ConnectTimeoutException
+import io.ktor.client.plugins.HttpRequestTimeoutException
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.timeout
 import io.ktor.client.request.header
@@ -18,18 +21,41 @@ import io.ktor.http.URLBuilder
 import io.ktor.http.contentType
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
 import java.net.URI
+import java.net.UnknownHostException
+import javax.net.ssl.SSLHandshakeException
 
 /** Which upstream API, and so which base URL, token scope and rate limiter, a request goes to. */
 enum class Upstream { DEFENDER, GRAPH }
 
 /** Rate-limit pool a Defender request draws from. */
 enum class RateBucket { DEFAULT, HUNTING, PACKAGE_URI, LIVE_RESPONSE }
+
+/**
+ * A state-changing request failed after it may have reached Defender, so its effect is unknown. Thrown
+ * only for that request itself, never for a lookup, a token request or a connection that was not made.
+ */
+class OutcomeUnknownException(override val cause: IOException) : IOException("The outcome of a state-changing request is unknown.", cause) {
+    val timedOut: Boolean get() = cause.isTimeout()
+}
+
+/** Whether this failure is a connect, socket or request timeout, directly or as a cause. */
+internal fun Throwable.isTimeout(): Boolean = generateSequence(this) { it.cause }.take(8)
+    .any { it is HttpRequestTimeoutException || it is ConnectTimeoutException || it is InterruptedIOException }
+
+/** Whether this failure happened before a connection existed, so nothing can have been sent. */
+private fun IOException.beforeSending(): Boolean =
+    this is ConnectException || this is UnknownHostException || this is NoRouteToHostException || this is SSLHandshakeException
 
 /**
  * HTTP client for the Defender for Endpoint API (and Microsoft Graph for hunting).
@@ -41,17 +67,27 @@ enum class RateBucket { DEFAULT, HUNTING, PACKAGE_URI, LIVE_RESPONSE }
  *  - **No redirects**: a 3xx could otherwise forward the bearer token to an arbitrary `Location`.
  *  - **Bounded memory**: bodies stream through a byte cap that aborts the transfer.
  *  - **Coroutine pacing**: a [Semaphore] bounds concurrent requests; per-bucket sliding-window
- *    limiters keep calls inside Defender's published quotas; 429s are retried after `Retry-After`
- *    (bounded), and a 401 refreshes the token once.
+ *    limiters keep calls inside Defender's published quotas, refusing a call that would wait too long;
+ *    429s are retried after `Retry-After` (bounded), and a 401 refreshes the token once.
  */
 class DefenderClient(
     private val config: Config,
     engine: HttpClientEngine? = null,
-    clock: () -> Long = System::currentTimeMillis,
+    /** Time source for token expiry (default: the wall clock) and, unless [limiterClock] is given, the limiters. */
+    clock: (() -> Long)? = null,
     private val sleep: suspend (Long) -> Unit = { delay(it) },
     /** Longest `Retry-After` honoured; a longer one is returned to the caller as the 429 it is. */
     private val maxRetryAfterMillis: Long = 30_000,
     private val maxRetries: Int = 2,
+    /** Time source for the rate limiters (default: monotonic). */
+    limiterClock: (() -> Long)? = null,
+    /** Longest wait for the local rate limiters; beyond it a call fails with [QuotaWaitExceededException]. */
+    private val maxQuotaWaitMillis: Long = SlidingWindowRateLimiter.DEFAULT_MAX_WAIT_MILLIS,
+    /**
+     * The same for a non-idempotent call, which must not run long after a human approved it. This one also
+     * covers the wait for a free request slot, which long hunting queries can hold for minutes.
+     */
+    private val maxActionQuotaWaitMillis: Long = 20_000,
 ) : AutoCloseable {
 
     /** Raw HTTP result. [text] is the (possibly truncated) body decoded as UTF-8. */
@@ -61,6 +97,10 @@ class DefenderClient(
         val text: String,
         val truncated: Boolean = false,
         val limitBytes: Long = 0,
+        /** The `Retry-After` header, when it is a non-negative number of seconds. */
+        val retryAfterSeconds: Long? = null,
+        /** A state change was answered with a 5xx, so it may have taken effect. */
+        val outcomeUnknown: Boolean = false,
     ) {
         val ok: Boolean get() = status in 200..299
     }
@@ -70,16 +110,7 @@ class DefenderClient(
     } else {
         HttpClient(OkHttp) {
             configure()
-            engine {
-                config {
-                    followRedirects(false)
-                    followSslRedirects(false)
-                    // Off: OkHttp would otherwise silently replay a POST whose response was lost, and a
-                    // state change must never run twice. Retries happen only in request(), which
-                    // knows which calls are idempotent.
-                    retryOnConnectionFailure(false)
-                }
-            }
+            engine { neverReplay() }
         }
     }
 
@@ -93,15 +124,35 @@ class DefenderClient(
         }
     }
 
-    val tokens = EntraTokenProvider(config, http, clock)
+    val tokens = EntraTokenProvider(config, http, clock ?: System::currentTimeMillis, sleep = sleep)
     private val concurrency = Semaphore(config.maxConcurrentRequests)
+    private val quotaClock = limiterClock ?: clock ?: MONOTONIC_MILLIS
     private val limiters = mapOf(
-        RateBucket.DEFAULT to SlidingWindowRateLimiter.defenderDefault(clock, sleep),
-        RateBucket.HUNTING to SlidingWindowRateLimiter.advancedHunting(clock, sleep),
-        RateBucket.PACKAGE_URI to SlidingWindowRateLimiter(listOf(RateRule(2, 60_000), RateRule(120, 3_600_000)), clock, sleep),
+        RateBucket.DEFAULT to SlidingWindowRateLimiter.defenderDefault(quotaClock, sleep),
+        RateBucket.HUNTING to SlidingWindowRateLimiter.advancedHunting(quotaClock, sleep),
+        RateBucket.PACKAGE_URI to SlidingWindowRateLimiter(listOf(RateRule(2, 60_000), RateRule(120, 3_600_000)), quotaClock, sleep),
         // Live response: 10 calls per minute per tenant.
-        RateBucket.LIVE_RESPONSE to SlidingWindowRateLimiter(listOf(RateRule(10, 60_000)), clock, sleep),
+        RateBucket.LIVE_RESPONSE to SlidingWindowRateLimiter(listOf(RateRule(10, 60_000)), quotaClock, sleep),
     )
+
+    /** Take a [concurrency] slot, giving up after [maxWaitMillis] when it is set. */
+    private suspend fun acquireSlot(maxWaitMillis: Long?) {
+        if (maxWaitMillis == null) return concurrency.acquire()
+        // A flag, not the block's result: the timeout can fire just after the slot was taken.
+        var taken = concurrency.tryAcquire()
+        try {
+            if (!taken) {
+                withTimeoutOrNull(maxWaitMillis) {
+                    concurrency.acquire()
+                    taken = true
+                }
+            }
+        } catch (e: CancellationException) {
+            if (taken) concurrency.release()
+            throw e
+        }
+        if (!taken) throw QuotaWaitExceededException(SLOT_RETRY_MILLIS, "All of this server's request slots are busy with long-running calls.")
+    }
 
     private fun baseUrl(upstream: Upstream) = when (upstream) {
         Upstream.DEFENDER -> config.apiBaseUrl
@@ -123,9 +174,11 @@ class DefenderClient(
      * Perform one API call.
      *
      * @param path absolute path beginning with `/`, built from validated, [Validators.seg]-encoded parts.
-     * @param idempotent whether a transient 5xx may be retried (true for reads, including the
-     *   read-only hunting POST; false for state changes, which are never replayed on a 5xx because
-     *   the first attempt may have taken effect).
+     * @param idempotent whether a transient 5xx or a dropped connection may be retried (true for reads,
+     *   including the read-only hunting POST; false for state changes, which are never replayed because
+     *   the first attempt may have taken effect). Timeouts are never retried.
+     * @throws QuotaWaitExceededException when the local rate limiter has no room soon enough; nothing was sent.
+     * @throws OutcomeUnknownException when a non-idempotent request failed after it may have been sent.
      */
     suspend fun request(
         method: HttpMethod,
@@ -176,31 +229,42 @@ class DefenderClient(
         var attempt = 0
         var refreshedToken = false
         while (true) {
-            limiters.getValue(bucket).acquire()
+            val started = quotaClock()
+            limiters.getValue(bucket).acquire(if (idempotent) maxQuotaWaitMillis else maxActionQuotaWaitMillis)
             val token = tokens.token(scope)
-            val response = concurrency.withPermit {
-                http.prepareRequest(url) {
-                    this.method = method
-                    header(HttpHeaders.Authorization, "Bearer $token")
-                    header(HttpHeaders.Accept, "application/json")
-                    url { query.forEach { (k, v) -> parameters.append(k, v) } }
-                    if (bucket == RateBucket.HUNTING) {
-                        val huntingTimeout = maxOf(config.requestTimeoutMillis, HUNTING_TIMEOUT_MILLIS)
-                        timeout {
-                            requestTimeoutMillis = huntingTimeout
-                            socketTimeoutMillis = huntingTimeout
+            acquireSlot(if (idempotent) null else maxActionQuotaWaitMillis - (quotaClock() - started))
+            val (api, retryAfter) = try {
+                try {
+                    http.prepareRequest(url) {
+                        this.method = method
+                        header(HttpHeaders.Authorization, "Bearer $token")
+                        header(HttpHeaders.Accept, "application/json")
+                        url { query.forEach { (k, v) -> parameters.append(k, v) } }
+                        if (bucket == RateBucket.HUNTING) {
+                            val huntingTimeout = maxOf(config.requestTimeoutMillis, HUNTING_TIMEOUT_MILLIS)
+                            timeout {
+                                requestTimeoutMillis = huntingTimeout
+                                socketTimeoutMillis = huntingTimeout
+                            }
                         }
-                    }
-                    if (body != null) {
-                        contentType(ContentType.Application.Json)
-                        setBody(JsonCodec.compact.encodeToString(JsonElement.serializer(), body))
-                    }
-                }.execute { it.toApiResponse(it.headers[HttpHeaders.RetryAfter]) }
+                        if (body != null) {
+                            contentType(ContentType.Application.Json)
+                            setBody(JsonCodec.compact.encodeToString(JsonElement.serializer(), body))
+                        }
+                    }.execute { it.toApiResponse(it.headers[HttpHeaders.RetryAfter]) }
+                } finally {
+                    concurrency.release()
+                }
+            } catch (e: IOException) {
+                if (!idempotent) throw if (e.beforeSending()) e else OutcomeUnknownException(e)
+                if (attempt >= maxRetries || e.isTimeout()) throw e
+                attempt++
+                sleep(backoffMillis(attempt))
+                continue
             }
-            val (api, retryAfter) = response
             when {
                 api.status == 401 && !refreshedToken -> {
-                    tokens.invalidate(scope)
+                    tokens.invalidate(scope, token)
                     refreshedToken = true
                     continue
                 }
@@ -216,6 +280,7 @@ class DefenderClient(
                     sleep(backoffMillis(attempt))
                     continue
                 }
+                api.status in 500..599 && !idempotent -> return api.copy(outcomeUnknown = true)
                 else -> return api
             }
         }
@@ -231,6 +296,7 @@ class DefenderClient(
             text = text,
             truncated = truncated,
             limitBytes = limit,
+            retryAfterSeconds = parseRetryAfter(retryAfter),
         ) to retryAfter
     }
 
@@ -241,12 +307,38 @@ class DefenderClient(
     companion object {
         private val TRANSIENT = setOf(502, 503, 504)
 
-        /** `Retry-After` in seconds (the HTTP-date form is not used by Defender), else exponential backoff. */
+        /**
+         * OkHttp must never repeat a request by itself: a state change must never run twice. Retries happen only
+         * in [send], which knows which calls are idempotent.
+         */
+        internal fun OkHttpConfig.neverReplay() = config {
+            followRedirects(false)
+            followSslRedirects(false)
+            // Would replay a POST whose response was lost.
+            retryOnConnectionFailure(false)
+            // Whatever the setting above says, OkHttp also repeats any request answered with 503 and `Retry-After: 0`.
+            addNetworkInterceptor { chain ->
+                val response = chain.proceed(chain.request())
+                if (response.code == 503 && response.header(HttpHeaders.RetryAfter)?.trim()?.toIntOrNull() == 0) {
+                    response.newBuilder().removeHeader(HttpHeaders.RetryAfter).build()
+                } else {
+                    response
+                }
+            }
+        }
+
+        /** `Retry-After` in seconds; null for anything else (the HTTP-date form is not used by Defender). */
+        internal fun parseRetryAfter(header: String?): Long? = header?.trim()?.toLongOrNull()?.takeIf { it >= 0 }
+
+        /** The wait [header] asks for, else exponential backoff. */
         internal fun retryAfterMillis(header: String?, attempt: Int): Long {
-            val seconds = header?.trim()?.toLongOrNull()?.takeIf { it >= 0 } ?: return backoffMillis(attempt + 1)
+            val seconds = parseRetryAfter(header) ?: return backoffMillis(attempt + 1)
             // Saturate rather than overflow: a huge Retry-After must stay huge, never wrap to "now".
             return if (seconds > Long.MAX_VALUE / 1000) Long.MAX_VALUE else seconds * 1000
         }
+
+        /** Suggested wait when every request slot stayed busy; how long they will be is not known. */
+        private const val SLOT_RETRY_MILLIS = 30_000L
 
         /** Advanced hunting may run for 200 s server-side; give it room beyond the general timeout. */
         const val HUNTING_TIMEOUT_MILLIS = 210_000L

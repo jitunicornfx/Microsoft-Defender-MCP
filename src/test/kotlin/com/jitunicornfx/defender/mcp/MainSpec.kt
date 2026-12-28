@@ -133,9 +133,20 @@ class MainSpec : FunSpec({
             val rig = Rig()
             val r = rig.command().test("--access destructive")
             r.statusCode shouldBe 0
-            r.stderr shouldContain "Access level 'destructive'"
+            r.stderr shouldContain "Access level 'destructive' enables: "
+            ToolRegistry.apiTools.filter { it.access == AccessLevel.DESTRUCTIVE }.map { it.name }.let { names ->
+                names shouldContain "defender_isolate_machine"
+                names.forEach { r.stderr shouldContain it }
+            }
+            r.stderr shouldContain "defender_submit_indicator with Block, BlockAndRemediate or Allowed"
             r.stderr shouldNotContain "WITHOUT human approval"
             rig.served.single().config.accessLevel shouldBe AccessLevel.DESTRUCTIVE
+        }
+
+        test("the destructive notice names only what the globs leave exposed") {
+            val narrowed = Rig().command().test("--access destructive --tools defender_isolate_machine")
+            narrowed.stderr shouldContain "enables: defender_isolate_machine.\n"
+            Rig().command().test("--access destructive --tools defender_get_machine").stderr shouldContain "enables: no selected tool."
         }
 
         test("--no-confirm with read-only access is not warned about") {
@@ -159,6 +170,8 @@ class MainSpec : FunSpec({
             r.statusCode shouldBe 0
             r.output shouldContain Config.ENV_TENANT_ID
             r.output shouldContain Config.ENV_MCP_AUTH_TOKEN
+            r.output shouldContain Config.ENV_MAX_CONTAINMENTS_PER_HOUR
+            r.output shouldContain Config.ENV_PROTECTED_TAGS
             // Hunting always runs on Microsoft Graph; there is no backend switch any more.
             r.output shouldNotContain "--hunting-backend"
             r.output shouldContain "stdio"
@@ -524,6 +537,31 @@ class MainSpec : FunSpec({
                 )
                 mcp.listTools().tools.map { it.name } shouldContain "defender_server_info"
                 mcp.close()
+            } finally {
+                client.close()
+                http.engine.stop(0, 1_000)
+                http.shutdown()
+            }
+        }
+
+        test("an idle Streamable HTTP session expires after the configured timeout") {
+            HTTP_SESSION_IDLE_TIMEOUT shouldBe kotlin.time.Duration.parse("30m")
+            val port = freePort()
+            val config = testConfig()
+            val http = buildHttpRuntime(
+                DefenderRuntime(config, client = FakeDefender().client(config)),
+                "127.0.0.1",
+                port,
+                sessionIdleTimeout = kotlin.time.Duration.parse("1s"),
+            )
+            http.engine.start(wait = false)
+            val client = HttpClient(OkHttp) { expectSuccess = false }
+            try {
+                client.post("http://127.0.0.1:$port$STREAMABLE_HTTP_PATH") {
+                    header(HttpHeaders.Accept, "application/json, text/event-stream")
+                    setBody(TextContent(INITIALIZE, io.ktor.http.ContentType.Application.Json))
+                }.status shouldBe HttpStatusCode.OK
+                io.kotest.assertions.nondeterministic.eventually(kotlin.time.Duration.parse("20s")) { http.sessions.liveCount shouldBe 0 }
             } finally {
                 client.close()
                 http.engine.stop(0, 1_000)

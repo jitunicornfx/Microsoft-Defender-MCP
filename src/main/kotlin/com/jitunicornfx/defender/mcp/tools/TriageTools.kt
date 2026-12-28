@@ -2,6 +2,7 @@ package com.jitunicornfx.defender.mcp.tools
 
 import com.jitunicornfx.defender.mcp.DefenderClient
 import com.jitunicornfx.defender.mcp.JsonCodec
+import com.jitunicornfx.defender.mcp.QuotaWaitExceededException
 import com.jitunicornfx.defender.mcp.ResponseRenderer
 import com.jitunicornfx.defender.mcp.ToolSpec
 import com.jitunicornfx.defender.mcp.Validators
@@ -12,6 +13,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -26,8 +28,16 @@ object TriageTools {
     const val DEFAULT_ITEMS = 25
     const val MAX_ITEMS = 200
 
-    /** One labelled read; [path] and [query] are fully validated before this is built. */
-    internal data class Section(val key: String, val path: String, val query: List<Pair<String, String>> = emptyList())
+    /**
+     * One labelled read; [path] and [query] are fully validated before this is built. [probesForMore] says
+     * the query asks for one record beyond the cap, so an extra record means "more exist", not a total.
+     */
+    internal data class Section(
+        val key: String,
+        val path: String,
+        val query: List<Pair<String, String>> = emptyList(),
+        val probesForMore: Boolean = false,
+    )
 
     /** Fetch all [sections] concurrently and merge them, each list capped at [maxItems]. */
     internal suspend fun fanOut(client: DefenderClient, sections: List<Section>, maxItems: Int): JsonObject = coroutineScope {
@@ -42,23 +52,38 @@ object TriageTools {
             client.get(section.path, section.query)
         } catch (e: CancellationException) {
             throw e
+        } catch (e: QuotaWaitExceededException) {
+            return JsonObject(mapOf("error" to JsonPrimitive(e.message)))
         } catch (e: Exception) {
             return JsonObject(mapOf("error" to JsonPrimitive("request failed (${e::class.simpleName})")))
         }
         if (!response.ok) {
-            val hint = ResponseRenderer.statusHint(response.status)
+            val hint = ResponseRenderer.hintFor(response)
             return JsonObject(mapOf("error" to JsonPrimitive("HTTP ${response.status}" + (hint?.let { ": $it" } ?: ""))))
         }
         val parsed = runCatching { JsonCodec.compact.parseToJsonElement(response.text) }.getOrNull()
             ?: return JsonObject(mapOf("error" to JsonPrimitive("response was not JSON")))
-        return capLists(parsed, maxItems)
+        return capLists(parsed, maxItems, section.probesForMore)
     }
 
-    /** Drop OData annotations and keep the first [maxItems] of a `value` list, noting how many there were. */
-    internal fun capLists(element: JsonElement, maxItems: Int): JsonElement {
+    /**
+     * Drop OData annotations and keep the first [maxItems] of a `value` list, noting how many there were,
+     * or only that more exist when the total is not known (a next page, or [probed] for one extra record).
+     */
+    internal fun capLists(element: JsonElement, maxItems: Int, probed: Boolean = false): JsonElement {
         if (element !is JsonObject) return element
         val cleaned = element.filterKeys { !it.startsWith("@odata.") }
         val list = cleaned["value"] as? JsonArray ?: return JsonObject(cleaned)
+        val hasNextPage = (element["@odata.nextLink"] ?: JsonNull) !is JsonNull
+        if (hasNextPage || (probed && list.size > maxItems)) {
+            val shown = list.take(maxItems)
+            return JsonObject(
+                mapOf(
+                    "items" to JsonArray(shown),
+                    "note" to JsonPrimitive("Only ${shown.size} items are shown and more exist; use the dedicated tool for the full list."),
+                ),
+            )
+        }
         if (list.size <= maxItems) return JsonArray(list)
         return JsonObject(
             mapOf(
@@ -71,8 +96,10 @@ object TriageTools {
 
     val machineTriage: ToolSpec = tool(
         name = "defender_machine_triage",
-        description = "One-call triage of a device: its properties, related alerts, logged-on users, recent machine " +
-            "actions and missing security updates, fetched concurrently. Use it as the starting point when a device is suspect.",
+        description = "One-call triage of a device: its properties, related alerts, logged-on users, machine " +
+            "actions and missing security updates, fetched concurrently. Use it as the starting point when a device is suspect. " +
+            "Sections are cut at max_items and say so; the actions shown are not necessarily the most recent, so use " +
+            "defender_list_machine_actions for the full history.",
         params = {
             string("machine_id", "Device ID (40 hex characters).", required = true, pattern = Patterns.MACHINE_ID)
             integer("max_items", "Items kept per list section.", 1, MAX_ITEMS, DEFAULT_ITEMS)
@@ -87,7 +114,12 @@ object TriageTools {
                 Section("machine", base),
                 Section("alerts", "$base/alerts"),
                 Section("logonUsers", "$base/logonusers"),
-                Section("recentActions", "/api/machineactions", listOf("\$filter" to "machineId eq '$id'", "\$top" to maxItems.toString())),
+                Section(
+                    "recentActions",
+                    "/api/machineactions",
+                    listOf("\$filter" to "machineId eq '$id'", "\$top" to (maxItems + 1).toString()),
+                    probesForMore = true,
+                ),
                 Section("missingKbs", "$base/getmissingkbs"),
             ),
             maxItems,

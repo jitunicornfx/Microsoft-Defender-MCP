@@ -117,6 +117,12 @@ object ToolRegistry {
                         "usedThisHour" to JsonPrimitive(gate.budgetUsed),
                     ),
                 ),
+                "containmentBudget" to JsonObject(
+                    mapOf(
+                        "perHour" to JsonPrimitive(gate.containmentLimit),
+                        "usedThisHour" to JsonPrimitive(gate.containmentUsed),
+                    ),
+                ),
                 "tools" to JsonArray(
                     selected.map {
                         JsonObject(

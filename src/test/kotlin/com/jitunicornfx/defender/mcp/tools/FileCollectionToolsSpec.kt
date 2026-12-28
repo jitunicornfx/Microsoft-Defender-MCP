@@ -194,6 +194,9 @@ private val WINDOWS_DENIED_CATEGORIES = listOf(
     ".ppk" to "C:\\Users\\bob\\Documents\\putty.ppk",
     ".jks" to "C:\\app\\trust.jks",
     ".keystore" to "C:\\app\\release.keystore",
+    "_netrc" to "C:\\Users\\bob\\_netrc",
+    ".git-credentials" to "C:\\Users\\bob\\.git-credentials",
+    "pgpass.conf" to "C:\\Users\\bob\\AppData\\Roaming\\postgresql\\pgpass.conf",
 )
 
 private val POSIX_DENIED_CATEGORIES = listOf(
@@ -226,6 +229,24 @@ private val POSIX_DENIED_CATEGORIES = listOf(
     ".jks" to "/opt/app/trust.jks",
     ".keystore" to "/opt/app/release.keystore",
     ".kdbx" to "/home/alice/vault.kdbx",
+    "Chrome (Linux)" to "/home/bob/.config/google-chrome/Default/Login Data",
+    "Chrome beta (Linux)" to "/home/bob/.config/google-chrome-beta/Default/Cookies",
+    "Chromium (snap)" to "/home/bob/snap/chromium/common/chromium/Default/Login Data",
+    "Chrome (flatpak)" to "/home/bob/.var/app/com.google.Chrome/config/google-chrome/Default/Cookies",
+    "Edge (Linux)" to "/home/bob/.config/microsoft-edge/Default/Cookies",
+    "Brave (Linux)" to "/home/bob/.config/BraveSoftware/Brave-Browser/Default/Login Data",
+    "Firefox (Linux)" to "/home/bob/.mozilla/firefox/x.default/logins.json",
+    "Firefox (snap)" to "/home/bob/snap/firefox/common/.mozilla/firefox/x.default/key4.db",
+    "Chrome (macOS)" to "/Users/bob/Library/Application Support/Google/Chrome/Default/Cookies",
+    "Edge (macOS)" to "/Users/bob/Library/Application Support/Microsoft Edge/Default/Login Data",
+    "Brave (macOS)" to "/Users/bob/Library/Application Support/BraveSoftware/Brave-Browser/Default/Cookies",
+    "Firefox (macOS)" to "/Users/bob/Library/Application Support/Firefox/Profiles/x/key4.db",
+    "Safari cookies" to "/Users/bob/Library/Cookies/Cookies.binarycookies",
+    "Safari container cookies" to "/Users/bob/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
+    ".netrc" to "/home/bob/.netrc",
+    ".git-credentials" to "/home/bob/.git-credentials",
+    "git XDG credentials" to "/home/bob/.config/git/credentials",
+    ".pgpass" to "/home/bob/.pgpass",
 )
 
 private val MALFORMED_PATHS = listOf(
@@ -663,8 +684,12 @@ class FileCollectionToolsSpec : FunSpec({
             val r = FileRig(maxActions = 50, clock = { now.get() }, sleep = { sleeps += it; now.addAndGet(it) })
             repeat(10) { r.collect().failed shouldBe false }
             sleeps.shouldBeEmpty()
+            // An approved collection never runs long after its approval: it is refused, and nothing is sent.
+            r.collect().text() shouldContain "NOT sent. Retry in 60 seconds."
+            sleeps.shouldBeEmpty()
+            r.posts shouldHaveSize 10
+            now.addAndGet(60_000)
             r.collect().failed shouldBe false
-            sleeps shouldContainExactly listOf(60_000L)
             r.posts shouldHaveSize 11
         }
 
@@ -677,8 +702,9 @@ class FileCollectionToolsSpec : FunSpec({
             repeat(2) { client.get("/api/machineactions/$ACTION_ID/getPackageUri", bucket = RateBucket.PACKAGE_URI) }
             repeat(20) { client.get("/api/machines") }
             sleeps.shouldBeEmpty()
+            now.addAndGet(40_000)
             client.request(HttpMethod.Post, "/api/machines/$MACHINE_ID/runliveresponse", bucket = RateBucket.LIVE_RESPONSE)
-            sleeps shouldContainExactly listOf(60_000L)
+            sleeps shouldContainExactly listOf(20_000L)
             // A minute later the window has room again.
             repeat(9) { client.request(HttpMethod.Post, "/api/machines/$MACHINE_ID/runliveresponse", bucket = RateBucket.LIVE_RESPONSE) }
             sleeps shouldHaveSize 1
@@ -867,6 +893,21 @@ class FileCollectionToolsSpec : FunSpec({
             r.link().text() shouldContain "not permitted"
             r.approver.asked shouldBe 0
             r.fake.recorded.shouldBeEmpty()
+        }
+    }
+
+    context("defender_collect_file: the protected-tag check is repeated after approval") {
+        withData(
+            nameFn = { it.first },
+            "protected meanwhile" to Canned(body = """{"osPlatform":"Windows11","machineTags":["Tier0"]}"""),
+            "unreadable" to Canned(HttpStatusCode.Forbidden, "{}"),
+        ) { (_, after) ->
+            val r = FileRig(protectedTags = setOf("tier0"))
+            r.machine = { if (r.approver.asked == 0) Canned(body = MACHINE_JSON) else after }
+            r.collect().failed shouldBe true
+            r.approver.asked shouldBe 1
+            r.posts.shouldBeEmpty()
+            r.audit.lines.last() shouldContain "\"outcome\":\"refused_"
         }
     }
 })

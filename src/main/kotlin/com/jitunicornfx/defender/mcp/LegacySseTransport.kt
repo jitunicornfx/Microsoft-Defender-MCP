@@ -1,9 +1,14 @@
 package com.jitunicornfx.defender.mcp
 
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.install
+import io.ktor.server.http.HttpRequestLifecycle
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
+import io.ktor.server.routing.method
 import io.ktor.server.routing.post
+import io.ktor.server.routing.route
 import io.ktor.server.sse.sse
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import io.modelcontextprotocol.kotlin.sdk.server.SseServerTransport
@@ -30,8 +35,9 @@ private const val CLOSE_TIMEOUT_MILLIS = 1_000L
  * closed from outside (the `--http` session cap, [ServerGovernor]) left its stream handler suspended
  * and the Server reachable from it; here the stream ends, and the client sees it end. The other way
  * round, a stream that ends (the handler is cancelled) closes its Server, which the cap then stops
- * counting. Ktor does not cancel it when a client silently drops an idle stream, which is why the
- * cap, not this, is what bounds such Servers.
+ * counting. Ktor cancels it when the client's connection closes only because [HttpRequestLifecycle] is
+ * installed on the stream's route, as in the SDK's own helper. A peer that vanishes without closing
+ * the connection is still noticed by nobody, and the cap bounds those.
  *
  * Requires the Ktor `SSE` plugin to be installed (done by `mcpStreamableHttp`).
  */
@@ -42,23 +48,29 @@ fun Route.legacySseTransport(
 ) {
     val transports = ConcurrentHashMap<String, SseServerTransport>()
 
-    sse(path) {
-        val transport = SseServerTransport(path, this, maxRequestBodySize)
-        transports[transport.sessionId] = transport
-        val server = newServer()
-        val closed = CompletableDeferred<Unit>()
-        server.onClose {
-            transports.remove(transport.sessionId)
-            closed.complete(Unit)
-        }
-        try {
-            server.createSession(transport)
-            closed.await()
-        } finally {
-            transports.remove(transport.sessionId)
-            // Bounded: this also runs as the engine stops, which must not wait on a dead connection.
-            if (!closed.isCompleted) {
-                withContext(NonCancellable) { withTimeoutOrNull(CLOSE_TIMEOUT_MILLIS) { runCatching { server.close() } } }
+    // The GET alone: a message POST must finish even if its client hangs up without reading the reply.
+    route(path) {
+        method(HttpMethod.Get) {
+            install(HttpRequestLifecycle) { cancelCallOnClose = true }
+            sse {
+                val transport = SseServerTransport(path, this, maxRequestBodySize)
+                transports[transport.sessionId] = transport
+                val server = newServer()
+                val closed = CompletableDeferred<Unit>()
+                server.onClose {
+                    transports.remove(transport.sessionId)
+                    closed.complete(Unit)
+                }
+                try {
+                    server.createSession(transport)
+                    closed.await()
+                } finally {
+                    transports.remove(transport.sessionId)
+                    // Bounded: this also runs as the engine stops, which must not wait on a dead connection.
+                    if (!closed.isCompleted) {
+                        withContext(NonCancellable) { withTimeoutOrNull(CLOSE_TIMEOUT_MILLIS) { runCatching { server.close() } } }
+                    }
+                }
             }
         }
     }

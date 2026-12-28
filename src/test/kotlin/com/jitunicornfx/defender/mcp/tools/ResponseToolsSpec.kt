@@ -469,13 +469,12 @@ class ResponseToolsSpec : FunSpec({
             m shouldContain "- Tags: \"a b\""
         }
 
-        test("a long tag list is clipped to 200 characters") {
+        test("a long tag list is shown whole") {
             val r = Rig()
-            val tags = (1..40).joinToString(",") { "\"tag-number-$it\"" }
-            r.machine = { Canned(body = """{"machineTags":[$tags]}""") }
+            val tags = (1..40).map { "tag-number-$it" }
+            r.machine = { Canned(body = """{"machineTags":[${tags.joinToString(",") { "\"$it\"" }}]}""") }
             r.isolate().failed shouldBe false
-            val line = r.message.lines().single { it.startsWith("- Tags: ") }
-            line.removePrefix("- Tags: \"").removeSuffix("\"").length shouldBe 200
+            r.message shouldContain "- Tags: \"${tags.joinToString(", ")}\""
         }
 
         test("quarantine shows device and file facts together") {
@@ -770,21 +769,22 @@ class ResponseToolsSpec : FunSpec({
     }
 
     context("multi-tenant") {
-        test("the approval prompt names the tenant, and the action goes to that tenant's API host") {
-            val config = Config(
-                credentials = EntraCredentials("aaaaaaaa-1111-2222-3333-444444444444", "aaaaaaaa-5555-6666-7777-888888888888", "secret-A"),
-                accessLevel = AccessLevel.DESTRUCTIVE,
-                tenantName = "contoso",
-                additionalTenants = listOf(
-                    TenantProfile(
-                        "fabrikam-gov",
-                        EntraCredentials("bbbbbbbb-1111-2222-3333-444444444444", "bbbbbbbb-5555-6666-7777-888888888888", "secret-B"),
-                        CloudEnvironment.GCC,
-                    ),
+        val config = Config(
+            credentials = EntraCredentials("aaaaaaaa-1111-2222-3333-444444444444", "aaaaaaaa-5555-6666-7777-888888888888", "secret-A"),
+            accessLevel = AccessLevel.DESTRUCTIVE,
+            tenantName = "contoso",
+            additionalTenants = listOf(
+                TenantProfile(
+                    "fabrikam-gov",
+                    EntraCredentials("bbbbbbbb-1111-2222-3333-444444444444", "bbbbbbbb-5555-6666-7777-888888888888", "secret-B"),
+                    CloudEnvironment.GCC,
                 ),
-                updateCheckDisabled = true,
-                autoUpdateDisabled = true,
-            )
+            ),
+            updateCheckDisabled = true,
+            autoUpdateDisabled = true,
+        )
+
+        test("the approval prompt names the tenant, and the action goes to that tenant's API host") {
             val fake = FakeDefender(api = { req ->
                 if (req.method == HttpMethod.Get) Canned(body = MACHINE_JSON) else Canned(body = POST_JSON)
             })
@@ -813,6 +813,44 @@ class ResponseToolsSpec : FunSpec({
                 missing.failed shouldBe true
                 fake.apiRequests shouldHaveSize 2
             }
+        }
+
+        test("a refusal decided by the tool is audited with the tenant it concerned") {
+            val fake = FakeDefender(api = { Canned(body = """{"machineTags":["Tier0"]}""") })
+            val audit = ListAudit()
+            val gate = ActionGate(config.confirmation, ActionBudget(config.maxActionsPerHour), audit)
+            DefenderRuntime(config.copy(protectedTags = setOf("tier0")), gate = gate, clientFactory = { fake.client(it) }).use { rt ->
+                invokeTool(
+                    rt.tools.first { it.name == "defender_isolate_machine" },
+                    jsonArgs("machine_id" to MACHINE_ID, "comment" to GOOD_COMMENT, "isolation_type" to "Full", "tenant" to "fabrikam-gov"),
+                    rt.context,
+                    FixedApprover(),
+                ).failed shouldBe true
+            }
+            audit.lines.single() shouldContain "\"Tenant\":\"fabrikam-gov\""
+        }
+    }
+
+    context("the protected-tag check is repeated after approval") {
+        withData(nameFn = { "$it: a tag added while the prompt was open refuses the action" }, CONTAINMENT_TOOLS) { which ->
+            val r = Rig(protectedTags = setOf("tier0"))
+            r.machine = { Canned(body = if (r.approver.asked == 0) """{"machineTags":[]}""" else """{"machineTags":["Tier0"]}""") }
+            val res = r.contain(which)
+            res.failed shouldBe true
+            res.text() shouldContain "Nothing was changed"
+            r.approver.asked shouldBe 1
+            r.posts.shouldBeEmpty()
+            r.audit.lines.last() shouldContain "\"refused_protected_tag\""
+        }
+
+        withData(nameFn = { "$it: a failed re-check refuses the action" }, CONTAINMENT_TOOLS) { which ->
+            val r = Rig(protectedTags = setOf("tier0"))
+            r.machine = { if (r.approver.asked == 0) Canned(body = MACHINE_JSON) else Canned(HttpStatusCode.Forbidden, "{}") }
+            val res = r.contain(which)
+            res.failed shouldBe true
+            res.text() shouldContain "could not be re-checked"
+            r.posts.shouldBeEmpty()
+            r.audit.lines.last() shouldContain "\"refused_recheck_failed\""
         }
     }
 })

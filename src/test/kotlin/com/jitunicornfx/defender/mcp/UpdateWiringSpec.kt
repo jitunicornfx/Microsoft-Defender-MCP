@@ -92,11 +92,10 @@ private val upwAsset = UpdateChecker.ReleaseAsset(
 private fun upwConfig(checkOff: Boolean = false, autoOff: Boolean = false): Config =
     testConfig().copy(updateCheckDisabled = checkOff, autoUpdateDisabled = autoOff)
 
-/** autoInstall runs at most once per JVM; reset its private guard so each test gets its own attempt. */
-private fun upwResetInstallGuard(value: Boolean = false) {
-    val field = Class.forName("com.jitunicornfx.defender.mcp.MainKt").getDeclaredField("installAttempted")
-    field.isAccessible = true
-    (field.get(null) as AtomicBoolean).set(value)
+/** autoInstall handles each release at most once per JVM; reset its guard so each test gets its own attempt. */
+private fun upwResetInstallGuard(vararg attempted: String) {
+    installAttempts.clear()
+    installAttempts += attempted
 }
 
 private fun upwFreePort(): Int = ServerSocket(0).use { it.localPort }
@@ -648,8 +647,8 @@ class UpdateWiringSpec : FunSpec({
             }
         }
 
-        test("an install is attempted at most once per process") {
-            upwResetInstallGuard(true) // as if another session already attempted it
+        test("an install is attempted at most once per process and release") {
+            upwResetInstallGuard(UPW_NEW_VERSION) // as if another session already attempted it
             upwStdio(upwConfig(), { CompletableDeferred(upwUpdate) }) { _, received ->
                 eventually(10.seconds) { received shouldHaveSize 1 }
                 upwQuiet(received, expected = 1)
@@ -663,6 +662,9 @@ class UpdateWiringSpec : FunSpec({
             config: Config,
             check: Deferred<UpdateChecker.Result>?,
             notifyGraceMillis: Long = 0,
+            repeatCheck: suspend () -> UpdateChecker.Result = { error("no repeat expected") },
+            recheckMillis: Long = UPDATE_RECHECK_MILLIS,
+            recheckRetryMillis: Long = UPDATE_RECHECK_RETRY_MILLIS,
             block: suspend (port: Int, MutableList<LoggingMessageNotification>) -> Unit,
         ) {
             val port = upwFreePort()
@@ -672,6 +674,9 @@ class UpdateWiringSpec : FunSpec({
                 port,
                 startCheck = { check },
                 notifyGraceMillis = notifyGraceMillis,
+                repeatCheck = repeatCheck,
+                recheckMillis = recheckMillis,
+                recheckRetryMillis = recheckRetryMillis,
             )
             http.engine.start(wait = false)
             val httpClient = HttpClient(OkHttp) {
@@ -707,6 +712,68 @@ class UpdateWiringSpec : FunSpec({
             }
             err shouldContain "Serving over HTTP on 127.0.0.1"
             err shouldContain "Automatic update did not complete"
+        }
+
+        test("the check repeats, updates the status, and a session opened later is offered the new release") {
+            UpdateInstaller.runningJar().shouldBeNull()
+            val published = AtomicBoolean(false)
+            withHttp(
+                upwConfig(),
+                CompletableDeferred(upwUpToDate),
+                repeatCheck = { if (published.get()) upwUpdate else upwUpToDate },
+                recheckMillis = 20,
+            ) { port, _ ->
+                eventually(5.seconds) { UpdateStatus.active.result?.updateAvailable shouldBe false }
+                published.set(true)
+                eventually(5.seconds) { UpdateStatus.active.result shouldBe upwUpdate }
+                // Only the check repeats: the session that was already open triggers no install.
+                UpdateStatus.active.installState shouldBe UpdateStatus.InstallState.NOT_ATTEMPTED
+
+                val laterHttp = HttpClient(OkHttp) { install(io.ktor.client.plugins.sse.SSE) }
+                val later = upwClient(mutableListOf())
+                try {
+                    later.connect(StreamableHttpClientTransport(laterHttp, "http://127.0.0.1:$port$STREAMABLE_HTTP_PATH") {
+                        header(HttpHeaders.Accept, "application/json, text/event-stream")
+                    })
+                    eventually(10.seconds) { UpdateStatus.active.installState shouldBe UpdateStatus.InstallState.FAILED }
+                    installAttempts shouldBe setOf(UPW_NEW_VERSION)
+                } finally {
+                    runCatching { later.close() }
+                    laterHttp.close()
+                }
+            }
+        }
+
+        test("a check without an answer is retried on the shorter interval, even if a retry throws") {
+            val calls = AtomicInteger()
+            withHttp(
+                upwConfig(),
+                CompletableDeferred(upwNoAnswer),
+                repeatCheck = {
+                    when (calls.incrementAndGet()) {
+                        1 -> error("offline")
+                        2 -> upwNoAnswer
+                        else -> upwUpToDate
+                    }
+                },
+                recheckRetryMillis = 20,
+            ) { _, _ ->
+                eventually(5.seconds) { UpdateStatus.active.checkState shouldBe UpdateStatus.CheckState.COMPLETED }
+                delay(200)
+                calls.get() shouldBe 3 // answered: back to the daily interval
+            }
+        }
+
+        test("a disabled check never repeats") {
+            val calls = AtomicInteger()
+            withHttp(
+                upwConfig(checkOff = true, autoOff = true),
+                null,
+                repeatCheck = { calls.incrementAndGet(); upwUpdate },
+                recheckMillis = 10,
+                recheckRetryMillis = 10,
+            ) { _, _ -> delay(200) }
+            calls.get() shouldBe 0
         }
 
         test("grace 0, update available, auto-update off: no install attempted") {

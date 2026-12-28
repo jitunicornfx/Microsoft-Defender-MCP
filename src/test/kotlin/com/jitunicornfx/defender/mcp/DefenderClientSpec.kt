@@ -8,6 +8,7 @@ import com.jitunicornfx.defender.mcp.testutil.TEST_TENANT
 import com.jitunicornfx.defender.mcp.testutil.testConfig
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FunSpec
+import io.kotest.datatest.withData
 import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.booleans.shouldBeTrue
 import io.kotest.matchers.collections.shouldBeEmpty
@@ -26,6 +27,8 @@ import io.kotest.property.arbitrary.string
 import io.kotest.property.checkAll
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.network.sockets.ConnectTimeoutException
+import io.ktor.client.plugins.HttpRequestTimeoutException
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
@@ -46,6 +49,11 @@ import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.Collections
@@ -242,6 +250,13 @@ class DefenderClientSpec : FunSpec({
             fake.apiRequests shouldHaveSize 1
         }
 
+        test("the response carries Retry-After only when it is a non-negative integer") {
+            listOf("300" to 300L, "0" to 0L, "-5" to null, "soon" to null).forEach { (header, seconds) ->
+                val fake = FakeDefender(api = statuses(429, headers = mapOf(HttpHeaders.RetryAfter to header)))
+                fake.client().get("/api/machines").retryAfterSeconds shouldBe seconds
+            }
+        }
+
         test("exactly the maximum Retry-After is still honoured") {
             val sleeps = mutableListOf<Long>()
             val fake = FakeDefender(api = statuses(429, 200, headers = mapOf(HttpHeaders.RetryAfter to "30")))
@@ -330,6 +345,75 @@ class DefenderClientSpec : FunSpec({
                 fake.client().get("/api/machines").status shouldBe code
                 fake.apiRequests shouldHaveSize 1
             }
+        }
+    }
+
+    context("connection failures") {
+        /** Fails the first [times] API calls with [error], then answers 200. */
+        fun failing(times: Int, error: () -> Throwable): FakeDefender {
+            val n = AtomicInteger()
+            return FakeDefender(api = { if (n.getAndIncrement() < times) throw error() else Canned() })
+        }
+
+        test("a GET whose connection drops is retried with backoff") {
+            val sleeps = mutableListOf<Long>()
+            val fake = failing(2) { IOException("unexpected end of stream") }
+            fake.client(sleep = { sleeps += it }).get("/api/machines").status shouldBe 200
+            sleeps shouldContainExactly listOf(1_000L, 2_000L)
+            fake.apiRequests shouldHaveSize 3
+        }
+
+        test("retries are bounded by maxRetries") {
+            val fake = failing(9) { SocketException("connection reset") }
+            shouldThrow<IOException> { fake.client().get("/api/machines") }
+            fake.apiRequests shouldHaveSize 3
+            shouldThrow<IOException> { DefenderClient(testConfig(), fake.engine, sleep = {}, maxRetries = 0).get("/api/machines") }
+            fake.apiRequests shouldHaveSize 4
+        }
+
+        withData(
+            nameFn = { "a GET is not retried after ${it::class.simpleName}" },
+            HttpRequestTimeoutException("https://api.security.microsoft.com", 1_000L),
+            ConnectTimeoutException("connect timeout"),
+            SocketTimeoutException("read timed out"),
+        ) { timeout ->
+            val fake = failing(1) { timeout }
+            shouldThrow<IOException> { fake.client().get("/api/machines") }
+            fake.apiRequests shouldHaveSize 1
+        }
+
+        suspend fun isolate(fake: FakeDefender) = fake.client().request(HttpMethod.Post, "/api/machines/$MACHINE_ID/isolate")
+
+        test("a state-changing POST is sent once, and its outcome reported as unknown") {
+            val fake = failing(1) { SocketException("connection reset") }
+            shouldThrow<OutcomeUnknownException> { isolate(fake) }.timedOut shouldBe false
+            fake.apiRequests shouldHaveSize 1
+            val slow = failing(1) { HttpRequestTimeoutException("https://api.security.microsoft.com", 1_000L) }
+            shouldThrow<OutcomeUnknownException> { isolate(slow) }.timedOut shouldBe true
+            slow.apiRequests shouldHaveSize 1
+        }
+
+        withData(
+            nameFn = { "a POST that never connected (${it::class.simpleName}) has no unknown outcome" },
+            ConnectException("refused"),
+            ConnectTimeoutException("connect timeout"),
+            UnknownHostException("api.security.microsoft.com"),
+        ) { error ->
+            val fake = failing(1) { error }
+            (shouldThrow<IOException> { isolate(fake) } is OutcomeUnknownException) shouldBe false
+            fake.apiRequests shouldHaveSize 1
+        }
+
+        test("a token failure before a POST is not an unknown outcome") {
+            val fake = FakeDefender(token = { throw SocketException("connection reset") })
+            shouldThrow<TokenAcquisitionException> { isolate(fake) }
+            fake.apiRequests.shouldBeEmpty()
+        }
+
+        test("only a 5xx to a state change is flagged as an unknown outcome") {
+            isolate(FakeDefender(api = statuses(500))).outcomeUnknown shouldBe true
+            isolate(FakeDefender(api = statuses(400))).outcomeUnknown shouldBe false
+            FakeDefender(api = statuses(500)).client().get("/api/machines").outcomeUnknown shouldBe false
         }
     }
 
@@ -437,6 +521,48 @@ class DefenderClientSpec : FunSpec({
             client.get("/api/machines")
             sleeps shouldContainExactly listOf(60_000L)
             fake.tokenRequests shouldHaveSize 1
+        }
+    }
+
+    context("bounded quota wait") {
+        test("a state change waits at most 20 s for the local limiter, a read at most 75 s; nothing is sent beyond that") {
+            val now = AtomicLong(0)
+            val fake = FakeDefender()
+            val client = DefenderClient(testConfig(), fake.engine, clock = { now.get() }, sleep = { now.addAndGet(it) })
+            suspend fun isolate() = client.request(HttpMethod.Post, "/api/machines/$MACHINE_ID/isolate")
+            repeat(100) { client.get("/api/machines") }
+            now.set(39_999)
+            shouldThrow<QuotaWaitExceededException> { isolate() }.retryAfterMillis shouldBe 20_001
+            fake.apiRequests shouldHaveSize 100
+            now.set(40_000)
+            isolate().status shouldBe 200
+            now.get() shouldBe 60_000
+        }
+
+        test("a read is refused when only the hourly rule would free a permit") {
+            val now = AtomicLong(0)
+            val fake = FakeDefender()
+            val client = DefenderClient(testConfig(), fake.engine, clock = { now.get() }, sleep = { now.addAndGet(it) })
+            repeat(1_500) { client.get("/api/machines") }
+            shouldThrow<QuotaWaitExceededException> { client.get("/api/machines") }
+            fake.apiRequests shouldHaveSize 1_500
+        }
+
+        test("the limiters run on their own clock, so a wall-clock step back does not stall calls") {
+            val wall = AtomicLong(3_600_000)
+            val monotonic = AtomicLong(0)
+            val sleeps = mutableListOf<Long>()
+            val client = DefenderClient(
+                testConfig(),
+                FakeDefender().engine,
+                clock = { wall.get() },
+                sleep = { sleeps += it; monotonic.addAndGet(it) },
+                limiterClock = { monotonic.get() },
+            )
+            repeat(100) { client.get("/api/machines") }
+            wall.set(0)
+            client.get("/api/machines").status shouldBe 200
+            sleeps shouldContainExactly listOf(60_000L)
         }
     }
 

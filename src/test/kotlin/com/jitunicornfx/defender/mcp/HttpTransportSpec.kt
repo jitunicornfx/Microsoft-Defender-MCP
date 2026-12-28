@@ -47,7 +47,11 @@ import io.ktor.server.testing.testApplication
 import io.modelcontextprotocol.kotlin.sdk.client.Client
 import io.modelcontextprotocol.kotlin.sdk.client.SseClientTransport
 import io.modelcontextprotocol.kotlin.sdk.server.Server
+import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
+import io.modelcontextprotocol.kotlin.sdk.types.Tool
+import io.modelcontextprotocol.kotlin.sdk.types.ToolSchema
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -324,15 +328,52 @@ class HttpTransportSpec : FunSpec({
             }
         }
 
-        test("brute force: after N failures even the right token gets 429 with Retry-After") {
+        test("brute force: after N failures even the right token gets 429 with Retry-After, if it is short enough to guess") {
             testApplication {
-                application { guarded(loopbackSecurity(token = GOOD_TOKEN, maxFailures = 3)) }
+                val short = "a".repeat(HttpSecurity.MIN_TOKEN_LENGTH - 1)
+                application { guarded(loopbackSecurity(token = short, maxFailures = 3)) }
                 repeat(3) {
                     http().get("/x") { header(HttpHeaders.Authorization, "Bearer guess$it") }.status shouldBe HttpStatusCode.Unauthorized
                 }
-                val blocked = http().get("/x") { header(HttpHeaders.Authorization, "Bearer $GOOD_TOKEN") }
+                val blocked = http().get("/x") { header(HttpHeaders.Authorization, "Bearer $short") }
                 blocked.status shouldBe HttpStatusCode.TooManyRequests
                 blocked.headers[HttpHeaders.RetryAfter] shouldBe "60"
+            }
+        }
+
+        test("bad attempts from a shared address do not lock out a client with a strong token, nor does it lift their throttle") {
+            testApplication {
+                val strong = "a".repeat(HttpSecurity.MIN_TOKEN_LENGTH)
+                application { guarded(loopbackSecurity(token = strong, maxFailures = 3)) }
+                repeat(3) {
+                    http().get("/x") { header(HttpHeaders.Authorization, "Bearer guess$it") }.status shouldBe HttpStatusCode.Unauthorized
+                }
+                http().get("/x") { header(HttpHeaders.Authorization, "Bearer $strong") }.status shouldBe HttpStatusCode.OK
+                val bad = http().get("/x") { header(HttpHeaders.Authorization, "Bearer guess") }
+                bad.status shouldBe HttpStatusCode.TooManyRequests
+                bad.headers[HttpHeaders.RetryAfter] shouldBe "60"
+                http().get("/x").status shouldBe HttpStatusCode.TooManyRequests
+            }
+        }
+
+        test("a request another site's page made without an Origin is refused with 403") {
+            testApplication {
+                application { guarded(loopbackSecurity(origins = listOf("https://app.example.com"))) }
+                listOf("cross-site", "same-site", " Cross-Site ").forEach {
+                    http().get("/x") { header("Sec-Fetch-Site", it) }.status shouldBe HttpStatusCode.Forbidden
+                }
+                // Typed into the address bar, or made by a page this server itself served.
+                listOf("none", "same-origin").forEach {
+                    http().get("/x") { header("Sec-Fetch-Site", it) }.status shouldBe HttpStatusCode.OK
+                }
+                http().get("/x") {
+                    header("Sec-Fetch-Site", "cross-site")
+                    header(HttpHeaders.Origin, "https://app.example.com")
+                }.status shouldBe HttpStatusCode.OK
+                http().get("/x") {
+                    header("Sec-Fetch-Site", "cross-site")
+                    header(HttpHeaders.Origin, "https://evil.example")
+                }.status shouldBe HttpStatusCode.Forbidden
             }
         }
 
@@ -414,7 +455,7 @@ class HttpTransportSpec : FunSpec({
             }
         }
 
-        test("a real legacy client connects, lists tools, and its Server closes when the stream ends") {
+        test("a real legacy client connects, lists tools, and its Server closes when the client disconnects") {
             val port = freePort()
             val http = buildHttpRuntime(newRuntime(), "127.0.0.1", port)
             http.engine.start(wait = false)
@@ -425,9 +466,8 @@ class HttpTransportSpec : FunSpec({
                 client.listTools().tools.map { it.name } shouldContain "defender_server_info"
                 http.sessions.liveCount shouldBe 1
                 client.close()
-                // CIO does not notice an idle stream's client leaving; stopping the engine cancels the
-                // stream handler, whose finally block must close (and so release) the Server.
-                http.engine.stop(0, 2_000)
+                httpClient.close()
+                // The engine is still running: only the closed connection can end the stream's handler.
                 eventually(10.seconds) { http.sessions.liveCount shouldBe 0 }
             } finally {
                 httpClient.close()
@@ -530,6 +570,70 @@ class HttpTransportSpec : FunSpec({
             client.close()
             eventually(5.seconds) { governor.liveCount shouldBe 1 }
             closed shouldContainExactly listOf("b")
+            scope.cancel()
+        }
+
+        /** An admitted Server with an initialized client, and a tool that runs until [release] completes. */
+        suspend fun ServerGovernor.connected(name: String, closed: MutableList<String>, release: CompletableDeferred<Unit>): Client {
+            val server = buildServer(newRuntime()).also { it.onClose { closed += name } }
+            server.addTool(Tool("block", ToolSchema())) {
+                release.await()
+                CallToolResult(content = emptyList())
+            }
+            admit(server)
+            val (clientT, serverT) = InMemoryTransport.createLinkedPair()
+            val client = Client(Implementation(name, "1.0"))
+            coroutineScope {
+                launch { client.connect(clientT) }
+                launch { server.createSession(serverT) }
+            }
+            client.listTools() // a round trip after `initialized`
+            return client
+        }
+
+        test("evicts the least recently used session, not the oldest") {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val governor = ServerGovernor(2, scope)
+            val closed = Collections.synchronizedList(mutableListOf<String>())
+            val release = CompletableDeferred(Unit)
+            val a = governor.connected("a", closed, release)
+            governor.connected("b", closed, release)
+            a.callTool("block", emptyMap()).isError shouldNotBe true
+            governor.connected("c", closed, release)
+            eventually(5.seconds) { closed shouldContainExactly listOf("b") }
+            governor.liveCount shouldBe 2
+            scope.cancel()
+        }
+
+        test("never evicts a session with a call in flight while an idle one exists") {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val governor = ServerGovernor(2, scope)
+            val closed = Collections.synchronizedList(mutableListOf<String>())
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val busy = buildServer(newRuntime()).also { it.onClose { closed += "busy" } }
+            busy.addTool(Tool("slow", ToolSchema())) {
+                started.complete(Unit)
+                release.await()
+                CallToolResult(content = emptyList())
+            }
+            governor.admit(busy)
+            val (clientT, serverT) = InMemoryTransport.createLinkedPair()
+            val client = Client(Implementation("busy", "1.0"))
+            coroutineScope {
+                launch { client.connect(clientT) }
+                launch { busy.createSession(serverT) }
+            }
+            val call = scope.launch { runCatching { client.callTool("slow", emptyMap()) } }
+            started.await()
+            // Used after the busy one, so by last use alone each would outlive it.
+            governor.connected("b", closed, release)
+            governor.connected("c", closed, release)
+            governor.connected("d", closed, release)
+            eventually(5.seconds) { closed shouldContainExactly listOf("b", "c") }
+            release.complete(Unit)
+            call.join()
+            governor.liveCount shouldBe 2
             scope.cancel()
         }
 

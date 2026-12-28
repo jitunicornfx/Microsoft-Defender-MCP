@@ -5,6 +5,7 @@ import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import io.modelcontextprotocol.kotlin.sdk.types.Tool
 import io.modelcontextprotocol.kotlin.sdk.types.ToolAnnotations
 import io.modelcontextprotocol.kotlin.sdk.types.ToolSchema
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -362,13 +363,52 @@ class ToolCall(
         details: List<Pair<String, String>>,
         facts: List<Pair<String, String>> = emptyList(),
         containment: Boolean = false,
+        auditLists: Map<String, List<String>> = emptyMap(),
     ): CallToolResult? =
         if (ctx.isMultiTenant) {
             // The tenant goes in the summary as well as the details, so the human sees which organisation is affected.
             ctx.gate.authorize(
-                spec.name, "$summary in tenant '${tenant.name}'", listOf("Tenant" to tenant.name) + details, approver, facts, containment,
+                spec.name, "$summary in tenant '${tenant.name}'", listOf("Tenant" to tenant.name) + details, approver, facts, containment, auditLists, ::keepRelease,
             )
         } else {
-            ctx.gate.authorize(spec.name, summary, details, approver, facts, containment)
+            ctx.gate.authorize(spec.name, summary, details, approver, facts, containment, auditLists, ::keepRelease)
         }
+
+    private var releaseBudget: (() -> Unit)? = null
+
+    private fun keepRelease(release: () -> Unit) {
+        releaseBudget = release
+    }
+
+    /**
+     * Give back the budget of an approved action that is known not to have reached the API, so refusals made here
+     * cannot lock out real containment. Never call it once the request may have been sent.
+     */
+    fun approvedActionNotSent() {
+        releaseBudget?.invoke()
+        releaseBudget = null
+    }
+
+    /** Run a lookup that repeats a check after approval; null when it failed for any reason, so the caller can refuse and audit. */
+    suspend fun <T : Any> recheck(lookup: suspend () -> T?): T? = try {
+        lookup()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    /** Audit a refusal the tool decided itself, naming the tenant as [authorize] does. Nothing was sent, so its budget is returned. */
+    fun recordRefusal(outcome: String, summary: String, details: List<Pair<String, String>> = emptyList()) {
+        approvedActionNotSent()
+        ctx.gate.recordRefusal(
+            spec.name, outcome, summary, if (ctx.isMultiTenant) listOf("Tenant" to tenant.name) + details else details,
+        )
+    }
+
+    /**
+     * Whether a human had time to change the target while the approval prompt was open. Checks made before
+     * [authorize] are repeated after it when this is true.
+     */
+    val approvalTookTime: Boolean get() = ctx.config.confirmation != ConfirmationMode.NONE
 }

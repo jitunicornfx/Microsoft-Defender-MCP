@@ -1,3 +1,4 @@
+import java.security.MessageDigest
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -9,7 +10,7 @@ plugins {
 }
 
 group = "com.jitunicornfx.defender"
-version = "0.4.0"
+version = "0.4.1"
 
 dependencies {
     implementation(platform(libs.ktor.bom))
@@ -48,6 +49,8 @@ application {
 kotlin {
     compilerOptions {
         jvmTarget = JvmTarget.JVM_21
+        // Compile against the JDK 21 API, so a newer build JDK cannot let a newer method slip in.
+        freeCompilerArgs.add("-Xjdk-release=21")
         javaParameters = true
     }
 }
@@ -95,7 +98,6 @@ tasks.jacocoTestCoverageVerification {
     }
 }
 
-
 // SERVER_VERSION in McpServerFactory.kt is what the MCP handshake, the update check and the User-Agent
 // report. If it drifts from `version`, a release would see its own tag as newer and reinstall itself on
 // every start, so this check makes that state unbuildable.
@@ -122,8 +124,36 @@ val verifyServerVersion = tasks.register("verifyServerVersion") {
     }
 }
 
+// The fat JAR redistributes third-party code, so THIRD-PARTY-NOTICES.md must cover everything in it.
+val verifyThirdPartyNotices = tasks.register("verifyThirdPartyNotices") {
+    group = "verification"
+    description = "Fails if a bundled dependency's Maven group is missing from THIRD-PARTY-NOTICES.md."
+    val groups = configurations.runtimeClasspath.flatMap { it.incoming.resolutionResult.rootComponent }.map { root ->
+        val seen = linkedSetOf<ResolvedComponentResult>()
+        val queue = ArrayDeque(listOf(root))
+        while (queue.isNotEmpty()) {
+            val component = queue.removeFirst()
+            if (seen.add(component)) {
+                component.dependencies.filterIsInstance<ResolvedDependencyResult>().forEach { queue.add(it.selected) }
+            }
+        }
+        seen.mapNotNull { (it.id as? ModuleComponentIdentifier)?.group }.toSortedSet().toList()
+    }
+    val notices = layout.projectDirectory.file("THIRD-PARTY-NOTICES.md")
+    val marker = layout.buildDirectory.file("verification/third-party-notices-ok.txt")
+    inputs.property("groups", groups)
+    inputs.file(notices)
+    outputs.file(marker)
+    doLast {
+        val text = notices.asFile.readText()
+        val missing = groups.get().filterNot { "`$it`" in text }
+        if (missing.isNotEmpty()) throw GradleException("THIRD-PARTY-NOTICES.md does not cover: ${missing.joinToString()}")
+        marker.get().asFile.apply { parentFile.mkdirs() }.writeText(groups.get().joinToString("\n"))
+    }
+}
+
 tasks.check {
-    dependsOn(tasks.jacocoTestCoverageVerification, verifyServerVersion)
+    dependsOn(tasks.jacocoTestCoverageVerification, verifyServerVersion, verifyThirdPartyNotices)
 }
 
 tasks.jar {
@@ -137,6 +167,13 @@ tasks.shadowJar {
     archiveClassifier.set("all")
     archiveVersion.set(project.version.toString())
     mergeServiceFiles()
+    // Shadow drops duplicate paths before its transformers run, so without this only one JAR's providers survive.
+    filesMatching("META-INF/services/**") { duplicatesStrategy = DuplicatesStrategy.INCLUDE }
+    from("LICENSE") {
+        into("META-INF")
+        rename { "LICENSE-microsoft-defender-mcp" }
+    }
+    from("THIRD-PARTY-NOTICES.md") { into("META-INF") }
     manifest {
         attributes(
             "Enable-Native-Access" to "ALL-UNNAMED",
@@ -144,5 +181,20 @@ tasks.shadowJar {
             "Implementation-Title" to "microsoft-defender-mcp",
             "Implementation-Version" to project.version.toString(),
         )
+    }
+}
+
+// Installed servers update themselves from a release, so a release artifact is only ever built through `check`.
+tasks.register("release") {
+    group = "distribution"
+    description = "Runs every check, then builds the release JAR and its .sha256 file."
+    dependsOn(tasks.check, tasks.shadowJar)
+    val jar = tasks.shadowJar.flatMap { it.archiveFile }
+    inputs.file(jar)
+    outputs.file(jar.map { File(it.asFile.path + ".sha256") })
+    doLast {
+        val file = jar.get().asFile
+        val digest = MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") { "%02x".format(it) }
+        File(file.path + ".sha256").writeText("$digest  ${file.name}\n")
     }
 }

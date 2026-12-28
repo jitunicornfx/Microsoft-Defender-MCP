@@ -442,6 +442,21 @@ class ResponseRendererSpec : FunSpec({
         }
     }
 
+    context("hints that depend on the response") {
+        test("a 429 shows Retry-After, capped; without it the generic hint stays") {
+            val r = ResponseRenderer(1_000)
+            r.render(err(429).copy(retryAfterSeconds = 300)).text() shouldContain "wait before retrying. Retry after 300 seconds."
+            r.render(err(429).copy(retryAfterSeconds = Long.MAX_VALUE)).text() shouldContain "Retry after 86400 seconds."
+            r.render(err(429)).text() shouldNotContain "Retry after"
+        }
+
+        test("a 5xx to a state change reports an unknown outcome instead of advising a retry") {
+            val text = ResponseRenderer(1_000).render(err(503).copy(outcomeUnknown = true)).text()
+            text shouldContain ResponseRenderer.OUTCOME_UNKNOWN
+            text shouldNotContain "retrying later may succeed"
+        }
+    }
+
     context("statusHint") {
         withData(
             mapOf(

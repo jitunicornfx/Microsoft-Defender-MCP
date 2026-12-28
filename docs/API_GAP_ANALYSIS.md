@@ -2,10 +2,14 @@
 
 Base URL for everything below: `https://api.security.microsoft.com`. Regional hosts work too, and an optional `/api/v1.0` prefix pins the version. Rate limits are per app unless noted.
 
-**What the repo already has.** I checked `C:\MCP Dev\Microsoft-Defender-MCP\src`:
-- `DefenderClientSpec.kt` already sends a test `POST /api/machines/{id}/isolate` with `{"Comment":..., "IsolationType":"Full"}`. The HTTP plumbing exists, but no tool is registered for it.
-- `PromptShield.kt` already blocks phrases like "isolate|offboard|quarantine all machines".
-- `defender_find_machines_by_ip` already calls `/api/machines/findbyip(ip='…',timestamp=…)`. That is the same "find device by internal IP" feature as the docs' `/api/machines/find(timestamp=,key=)`, so it is **not a gap**.
+**Status.** This analysis was written before phase 1. Rows marked **DONE** below have shipped; the README lists every
+current tool. What is still open:
+- **Alerts:** `defender_update_alert`; bulk update and create-from-event are later candidates.
+- **Files:** `defender_get_file_alerts`, `defender_get_file_machines`.
+- **Vulnerability management:** the organisation-level tools in 1e.
+- **Not planned:** see section 3.
+
+`defender_find_machines_by_ip` already covers the docs' `/api/machines/find(timestamp=,key=)`, so that is not a gap.
 
 ---
 
@@ -15,13 +19,13 @@ Base URL for everything below: `https://api.security.microsoft.com`. Regional ho
 
 | Endpoint | What it does | Proposed tool | Tier and why | Approval | App permission | Notable limits |
 |---|---|---|---|---|---|---|
-| `POST /api/machines/{id}/isolate` body `{Comment*, IsolationType: Full\|Selective\|UnManagedDevice}` | Cuts the device off the network | `defender_isolate_machine` | **DESTRUCTIVE**: disrupts the user and the business, though reversible | y | Machine.Isolate | Full: Win10 1703+, Win11, Linux. Selective: Win10 1709+. Full-tunnel VPN devices lose the MDE cloud. Default for IsolationType is undocumented, so always send it. |
-| `POST /api/machines/{id}/unisolate` `{Comment*}` | Releases from isolation | `defender_unisolate_machine` | **WRITE**: restores the normal state | y | Machine.Isolate | 400 "Action is already in progress" if a release is pending. Linux is labelled preview on this page (docs disagree). |
-| `POST /api/machines/{id}/restrictCodeExecution` `{Comment*}` | WDAC policy blocks all but Microsoft-signed apps | `defender_restrict_app_execution` | **DESTRUCTIVE**: severely disrupts the user, though reversible | y | Machine.RestrictExecution | Win10 1709+ or Win11, Defender AV required. 400 if already pending. |
-| `POST /api/machines/{id}/unrestrictCodeExecution` `{Comment*}` | Removes the app restriction | `defender_unrestrict_app_execution` | **WRITE**: restores the normal state | y | Machine.RestrictExecution | OS section on the page is copied from isolation. Assume the same OS support as restrict (inference). |
-| `POST /api/machines/{id}/runAntiVirusScan` `{Comment*, ScanType*: Quick\|Full}` | Starts a Defender AV scan | `defender_run_av_scan` | **WRITE**: low impact. It may remediate per AV policy and a Full scan loads the device, but a pending scan can be cancelled. | y | Machine.Scan | Win10 1709+, Win11, Linux, macOS. Works in passive mode. 400 if already pending. |
-| `POST /api/machines/{id}/StopAndQuarantineFile` `{Comment*, Sha1*}` (PascalCase path) | Kills the file's processes and removes the file | `defender_stop_and_quarantine_file` | **DESTRUCTIVE**: removes a file, and no API can restore it | y | Machine.StopAndQuarantine (or Machine.ReadWrite.All) | SHA-1 only. Win10 1703+ or Win11. Refused for Microsoft-signed or trusted-publisher files. AV must be at least passive. |
-| `POST /api/machineactions/{id}/cancel` `{Comment}` | Cancels a pending or in-progress action | `defender_cancel_machine_action` | **WRITE**: only stops actions that have not finished, and it makes no change to the device | y | Any one Machine.* action permission (the mapping is undocumented) | **Preview.** 404 if the action is unknown. Cannot undo an action that already finished. |
+| `POST /api/machines/{id}/isolate` body `{Comment*, IsolationType: Full\|Selective\|UnManagedDevice}` | Cuts the device off the network | **DONE** `defender_isolate_machine` | **DESTRUCTIVE**: disrupts the user and the business, though reversible | y | Machine.Isolate | Full: Win10 1703+, Win11, Linux. Selective: Win10 1709+. Full-tunnel VPN devices lose the MDE cloud. Default for IsolationType is undocumented, so always send it. |
+| `POST /api/machines/{id}/unisolate` `{Comment*}` | Releases from isolation | **DONE** `defender_unisolate_machine` | **WRITE**: restores the normal state | y | Machine.Isolate | 400 "Action is already in progress" if a release is pending. Linux is labelled preview on this page (docs disagree). |
+| `POST /api/machines/{id}/restrictCodeExecution` `{Comment*}` | WDAC policy blocks all but Microsoft-signed apps | **DONE** `defender_restrict_app_execution` | **DESTRUCTIVE**: severely disrupts the user, though reversible | y | Machine.RestrictExecution | Win10 1709+ or Win11, Defender AV required. 400 if already pending. |
+| `POST /api/machines/{id}/unrestrictCodeExecution` `{Comment*}` | Removes the app restriction | **DONE** `defender_unrestrict_app_execution` | **WRITE**: restores the normal state | y | Machine.RestrictExecution | OS section on the page is copied from isolation. Assume the same OS support as restrict (inference). |
+| `POST /api/machines/{id}/runAntiVirusScan` `{Comment*, ScanType*: Quick\|Full}` | Starts a Defender AV scan | **DONE** `defender_run_av_scan` | **WRITE**: low impact. It may remediate per AV policy and a Full scan loads the device, but a pending scan can be cancelled. | y | Machine.Scan | Win10 1709+, Win11, Linux, macOS. Works in passive mode. 400 if already pending. |
+| `POST /api/machines/{id}/StopAndQuarantineFile` `{Comment*, Sha1*}` (PascalCase path) | Kills the file's processes and removes the file | **DONE** `defender_stop_and_quarantine_file` | **DESTRUCTIVE**: removes a file, and no API can restore it | y | Machine.StopAndQuarantine (or Machine.ReadWrite.All) | SHA-1 only. Win10 1703+ or Win11. Refused for Microsoft-signed or trusted-publisher files. AV must be at least passive. |
+| `POST /api/machineactions/{id}/cancel` `{Comment}` | Cancels a pending or in-progress action | **DONE** `defender_cancel_machine_action` | **WRITE**: only stops actions that have not finished, and it makes no change to the device | y | Any one Machine.* action permission (the mapping is undocumented) | **Preview.** 404 if the action is unknown. Cannot undo an action that already finished. |
 | `POST /api/machines/{id}/offboard` | Stops the sensor, so EDR goes blind | n/a | **EXCLUDE** (see section 3) | n/a | Machine.Offboard | Cannot be reversed through the API. |
 | `POST /api/machines/{id}/runliveresponse` | PutFile, RunScript or GetFile on the endpoint | `defender_collect_file` | **IMPLEMENTED for GetFile only (DESTRUCTIVE)**. PutFile and RunScript stay excluded | y | Machine.LiveResponse | **Preview**. 10/min, 50 concurrent sessions |
 | `GET /api/machineactions/{id}/GetLiveResponseResultDownloadLink(index={n})` | SAS link to a live response result | `defender_get_collected_file_link` | **IMPLEMENTED (WRITE + approval)**, only for single-GetFile actions on non-sensitive paths | y | Machine.ReadWrite.All | **Preview**. Link valid 30 minutes |
@@ -32,9 +36,9 @@ Base URL for everything below: `https://api.security.microsoft.com`. Regional ho
 
 | Endpoint | What it does | Proposed tool | Tier and why | Approval | App permission | Notable limits |
 |---|---|---|---|---|---|---|
-| `GET /api/indicators` (`$filter`, `$top`≤10,000, `$skip`) | Lists active IoCs | `defender_list_indicators` | **READ_ONLY** | n | Ti.ReadWrite (only this app's own indicators) or Ti.ReadWrite.All. **No read-only TI scope exists.** | Returns active indicators only |
-| `POST /api/indicators` `{indicatorValue*, indicatorType*, action*, title*, description*, expirationTime, severity, rbacGroupNames, generateAlert, …}` | Creates an IoC, or updates it when the same value is posted again | `defender_submit_indicator` | **Split by action**: Audit or Warn is **WRITE**; Block, BlockAndRemediate or **Allowed** is **DESTRUCTIVE**. It is a tenant-wide policy change. | y | Ti.ReadWrite.All | 15,000 active per tenant, hard cap. No CIDR, wildcards or ranges. DomainName also matches subdomains. Not enforced while AV is passive. The key used to match an update is undocumented (presumably value plus type). |
-| `DELETE /api/indicators/{id}` | Removes an IoC | `defender_delete_indicator` | **DESTRUCTIVE**: tenant-wide, cannot be undone except by re-creating. Deleting an Allowed indicator turns detections back on; deleting a Block indicator unblocks. | y | Ti.ReadWrite.All | 204 on success, 404 if not found |
+| `GET /api/indicators` (`$filter`, `$top`≤10,000, `$skip`) | Lists active IoCs | **DONE** `defender_list_indicators` | **READ_ONLY** | n | Ti.ReadWrite (only this app's own indicators) or Ti.ReadWrite.All. **No read-only TI scope exists.** | Returns active indicators only |
+| `POST /api/indicators` `{indicatorValue*, indicatorType*, action*, title*, description*, expirationTime, severity, rbacGroupNames, generateAlert, …}` | Creates an IoC, or updates it when the same value is posted again | **DONE** `defender_submit_indicator` | **Split by action**: Audit or Warn is **WRITE**; Block, BlockAndRemediate or **Allowed** is **DESTRUCTIVE**. It is a tenant-wide policy change. | y | Ti.ReadWrite.All | 15,000 active per tenant, hard cap. No CIDR, wildcards or ranges. DomainName also matches subdomains. Not enforced while AV is passive. The key used to match an update is undocumented (presumably value plus type). |
+| `DELETE /api/indicators/{id}` | Removes an IoC | **DONE** `defender_delete_indicator` | **DESTRUCTIVE**: tenant-wide, cannot be undone except by re-creating. Deleting an Allowed indicator turns detections back on; deleting a Block indicator unblocks. | y | Ti.ReadWrite.All | 204 on success, 404 if not found |
 | `POST /api/indicators/import` `{Indicators:[≤500]}` | Bulk create or update | n/a | **DEFER**: bulk changes with partial-failure semantics | n/a | Ti.ReadWrite.All | 30/min. Results are per item (`isFailed`). |
 | `POST /api/indicators/BatchDelete` `{IndicatorIds:[≤500]}` | Bulk delete | n/a | **DEFER/EXCLUDE**: whether a 403 or 404 rolls back the batch is undocumented | n/a | Ti.ReadWrite.All | 30/min |
 
@@ -42,9 +46,9 @@ Base URL for everything below: `https://api.security.microsoft.com`. Regional ho
 
 | Endpoint | What it does | Proposed tool | Tier and why | Approval | App permission | Notable limits |
 |---|---|---|---|---|---|---|
-| `GET /api/alerts` (`$filter`, `$top`≤10,000, `$expand=evidence`) | Lists alerts | `defender_list_alerts` | READ_ONLY | n | Alert.ReadWrite.All (the docs list no Alert.Read.All; check whether it is available in the tenant) | 100/min |
-| `GET /api/alerts/{id}` | Gets one alert | `defender_get_alert` | READ_ONLY | n | as above | Whether `$expand` works on a single alert is undocumented |
-| `GET /api/alerts/{id}/domains`, `/ips`, `/files`, `/machine`, `/user` | Entities related to an alert | `defender_get_alert_entities` (one composite tool) or 5 separate tools | READ_ONLY | n | URL.Read.All / Ip.Read.All / File.Read.All / Machine.Read.All / User.Read.All (the MDE permission, not the Graph one) | Docs examples for domains and IPs drop the `/api` prefix. Use `/api`. |
+| `GET /api/alerts` (`$filter`, `$top`≤10,000, `$expand=evidence`) | Lists alerts | **DONE** `defender_list_alerts` | READ_ONLY | n | Alert.ReadWrite.All (the docs list no Alert.Read.All; check whether it is available in the tenant) | 100/min |
+| `GET /api/alerts/{id}` | Gets one alert | **DONE** `defender_get_alert` | READ_ONLY | n | as above | Whether `$expand` works on a single alert is undocumented |
+| `GET /api/alerts/{id}/domains`, `/ips`, `/files`, `/machine`, `/user` | Entities related to an alert | **DONE** `defender_get_alert_entities` (one composite tool) or 5 separate tools | READ_ONLY | n | URL.Read.All / Ip.Read.All / File.Read.All / Machine.Read.All / User.Read.All (the MDE permission, not the Graph one) | Docs examples for domains and IPs drop the `/api` prefix. Use `/api`. |
 | `PATCH /api/alerts/{id}` | Sets status, assignee, classification, determination, comment | `defender_update_alert` | **WRITE**: fields can be patched back, but comments are append-only | y | Alert.ReadWrite.All (the page prints "Alerts.ReadWrite.All", a typo) | Determination enum names conflict across pages (ConfirmedActivity vs ConfirmedUserActivity, NotMalicious vs Clean). Test against a live tenant. |
 | `POST /api/alerts/batchUpdate` | Updates many alerts | `defender_update_alerts_bulk` | **DESTRUCTIVE**: bulk change, and the empty response body gives no per-alert confirmation | y | Alert.ReadWrite.All | 10/min, 500/hr. No documented maximum for alertIds, so set a server-side cap. |
 | `POST /api/alerts/CreateAlertByReference` | Creates an alert from an advanced hunting event | `defender_create_alert_from_event` | **DESTRUCTIVE** (or defer): starts AIR automatically, which can remediate; may merge into an existing alert; alerts cannot be deleted | y | Alert.ReadWrite.All | 15/min |
@@ -53,8 +57,8 @@ Base URL for everything below: `https://api.security.microsoft.com`. Regional ho
 
 | Endpoint | Proposed tool | Tier | App permission | Notes |
 |---|---|---|---|---|
-| `GET /api/files/{id}` | `defender_get_file` | READ_ONLY | File.Read.All | SHA1 or SHA256. MD5 support is uncertain. |
-| `GET /api/files/{id}/stats?lookBackHours=` | `defender_get_file_stats` | READ_ONLY | File.Read.All | Maximum 720 hours |
+| `GET /api/files/{id}` | **DONE** `defender_get_file` | READ_ONLY | File.Read.All | SHA1 or SHA256. MD5 support is uncertain. |
+| `GET /api/files/{id}/stats?lookBackHours=` | **DONE** `defender_get_file_stats` | READ_ONLY | File.Read.All | Maximum 720 hours |
 | `GET /api/files/{id}/alerts` | `defender_get_file_alerts` | READ_ONLY | Alert.ReadWrite.All (a write scope for a read) | SHA1 only. An unknown file returns an empty set. |
 | `GET /api/files/{id}/machines` | `defender_get_file_machines` | READ_ONLY | Machine.ReadWrite.All (a write scope for a read) | SHA1 only |
 
@@ -68,7 +72,7 @@ Base URL for everything below: `https://api.security.microsoft.com`. Regional ho
 | `GET /api/recommendations`; `/{id}`; `/{id}/software`; `/{id}/machineReferences`; `/{id}/vulnerabilities` | `defender_list_recommendations`, `defender_get_recommendation` (with sub-resource options) | SecurityRecommendation.Read.All. The software sub-resource needs Software.Read.All; the vulnerabilities sub-resource needs Vulnerability.Read.All. | list GA; rest preview |
 | `GET /api/Software`; `/{Id}`; `/{Id}/distributions`; `/{Id}/machineReferences`; `/{Id}/vulnerabilities`; `/{Id}/getmissingkbs` | `defender_list_software`, `defender_get_software` (with sub-resource options) | Software.Read.All (vulnerabilities sub-resource: Vulnerability.Read.All) | list and getmissingkbs GA; rest preview |
 | `GET /api/exposureScore`, `/api/exposureScore/ByMachineGroups`, `/api/configurationScore` | `defender_get_scores` | Score.Read.All | exposure: preview; configuration: GA |
-| `GET /api/deviceavinfo` | `defender_get_device_av_health` | Machine.Read.All | GA. 30/min. **May need a token with audience `https://api.securitycenter.microsoft.com`, or the call returns 403.** |
+| `GET /api/deviceavinfo` | **DONE** `defender_get_device_av_health` | Machine.Read.All | GA. 30/min. **May need a token with audience `https://api.securitycenter.microsoft.com`, or the call returns 403.** |
 
 ---
 
@@ -132,12 +136,12 @@ Base URL for everything below: `https://api.security.microsoft.com`. Regional ho
 
 ## 5. Phased plan
 
-**Phase 1: core containment and the reads it depends on (about 13 tools).**
+**Phase 1: core containment and the reads it depends on (about 13 tools). DONE in 0.3.0, except the per-device cooldown.**
 - Actions: `isolate_machine` (D), `unisolate_machine` (W), `restrict_app_execution` (D), `unrestrict_app_execution` (W), `run_av_scan` (W), `stop_and_quarantine_file` (D), `cancel_machine_action` (W, preview).
 - Reads: `get_file`, `get_file_stats`, `list_alerts`, `get_alert`, `get_alert_entities`, `get_device_av_health` (watch the token audience).
 - Infrastructure: per-device cooldown, a separate containment device-per-hour cap, tag deny-list, pre-action preview built into the approval prompt, and the new types added to the machine-action enum.
 
-**Phase 2: indicators and alert triage (about 6 tools).**
+**Phase 2: indicators and alert triage (about 6 tools). Indicators DONE in 0.4.0; `update_alert`, `get_file_alerts` and `get_file_machines` are open.**
 - `list_indicators` (R), `submit_indicator` (W for Audit/Warn, D for Block/BlockAndRemediate/Allowed; expiration required; legacy actions rejected; overwrite detection), `delete_indicator` (D).
 - `update_alert` (W), `get_file_alerts`, `get_file_machines`.
 
@@ -164,6 +168,5 @@ Base URL for everything below: `https://api.security.microsoft.com`. Regional ho
 - Rate limits are undocumented for most TVM endpoints.
 
 Relevant files:
-- `C:\MCP Dev\Microsoft-Defender-MCP\src\main\kotlin\com\jitunicornfx\defender\mcp\tools\MachineTools.kt`
-- `C:\MCP Dev\Microsoft-Defender-MCP\src\main\kotlin\com\jitunicornfx\defender\mcp\PromptShield.kt`
-- `C:\MCP Dev\Microsoft-Defender-MCP\src\test\kotlin\com\jitunicornfx\defender\mcp\DefenderClientSpec.kt`
+- `src/main/kotlin/com/jitunicornfx/defender/mcp/tools/`
+- `src/main/kotlin/com/jitunicornfx/defender/mcp/ToolRegistry.kt`

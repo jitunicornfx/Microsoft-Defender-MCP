@@ -3,6 +3,8 @@ package com.jitunicornfx.defender.mcp
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.time.Instant
+import java.time.temporal.ChronoUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -14,7 +16,8 @@ import java.util.concurrent.atomic.AtomicReference
  * authoritative answer and the notices are a courtesy.
  *
  * Process-wide, like [ResultBudget] and [SpoolStore]: `--http` builds a Server per session, but there
- * is one startup check and at most one install attempt per process. It holds no `Deferred` and
+ * is one check (repeated daily under `--http`) and at most one install attempt per release and process.
+ * It holds no `Deferred` and
  * nothing here suspends, so a tool handler reading [active] can never wait on a check in flight.
  */
 object UpdateStatus {
@@ -50,6 +53,8 @@ object UpdateStatus {
          * the JVM was already shutting down, in which case the staged file is not applied.
          */
         val appliesOnExit: Boolean = false,
+        /** When [result] was obtained; null until a check has reported. */
+        val checkedAt: Instant? = null,
     ) {
         /** True when new code is on disk and only a restart is needed to run it. */
         val restartRequired: Boolean
@@ -72,11 +77,22 @@ object UpdateStatus {
 
     /**
      * [UpdateChecker.check] never throws: on any failure it reports "no update" with no release
-     * named. Recorded as COMPLETED, that would read as "up to date" when nothing is known.
+     * named. Recorded as COMPLETED, that would read as "up to date" when nothing is known. A repeat
+     * that gets no answer keeps the last one, whose [Snapshot.checkedAt] says how old it is.
      */
-    fun recordCheck(result: UpdateChecker.Result) = update {
-        val answered = result.updateAvailable || result.latestRelease != null
-        it.copy(checkState = if (answered) CheckState.COMPLETED else CheckState.FAILED, result = result)
+    fun recordCheck(result: UpdateChecker.Result, at: Instant = Instant.now()) = update {
+        if (!result.answered && it.checkState == CheckState.COMPLETED) return@update it
+        val previous = it.result?.latestVersion
+        // An attempt that failed or was skipped says nothing about a release published since.
+        val stale = previous != null && previous != result.latestVersion &&
+            it.installState in setOf(InstallState.FAILED, InstallState.SKIPPED)
+        it.copy(
+            checkState = if (result.answered) CheckState.COMPLETED else CheckState.FAILED,
+            result = result,
+            installState = if (stale) InstallState.NOT_ATTEMPTED else it.installState,
+            failureReason = if (stale) null else it.failureReason,
+            checkedAt = at,
+        )
     }
 
     fun markAutoInstallDisabled() = update { it.copy(installState = InstallState.DISABLED) }
@@ -84,16 +100,32 @@ object UpdateStatus {
     fun recordInstall(outcome: UpdateInstaller.Outcome) = update { current ->
         when (outcome) {
             is UpdateInstaller.Outcome.Installed ->
-                current.copy(installState = InstallState.INSTALLED, installedVersion = outcome.version)
+                current.copy(
+                    installState = InstallState.INSTALLED,
+                    installedVersion = outcome.version,
+                    failureReason = null,
+                    appliesOnExit = false,
+                )
 
             // appliesOnExit stays false until the shutdown hook is actually registered.
             is UpdateInstaller.Outcome.Staged ->
-                current.copy(installState = InstallState.STAGED, installedVersion = outcome.version)
+                current.copy(
+                    installState = InstallState.STAGED,
+                    installedVersion = outcome.version,
+                    failureReason = null,
+                    appliesOnExit = false,
+                )
 
+            // An earlier release that is installed or staged still takes effect on restart.
             is UpdateInstaller.Outcome.Failed ->
-                current.copy(installState = InstallState.FAILED, failureReason = outcome.reason)
+                if (current.restartRequired) {
+                    current.copy(failureReason = outcome.reason)
+                } else {
+                    current.copy(installState = InstallState.FAILED, failureReason = outcome.reason)
+                }
 
-            UpdateInstaller.Outcome.Skipped -> current.copy(installState = InstallState.SKIPPED)
+            UpdateInstaller.Outcome.Skipped ->
+                if (current.restartRequired) current else current.copy(installState = InstallState.SKIPPED, failureReason = null)
         }
     }
 
@@ -136,6 +168,7 @@ object UpdateStatus {
 internal fun updateInfo(snapshot: UpdateStatus.Snapshot): JsonObject = buildJsonObject {
     put("currentVersion", SERVER_VERSION)
     put("check", snapshot.checkState.name.lowercase())
+    snapshot.checkedAt?.let { put("checkedAt", it.toSeconds()) }
     snapshot.result?.latestRelease?.let { put("latestRelease", it) }
     put("updateAvailable", snapshot.result?.updateAvailable ?: false)
     put("releaseUrl", snapshot.result?.releaseUrl ?: UpdateChecker.RELEASES_PAGE_URL)
@@ -162,7 +195,9 @@ internal fun updateSummary(snapshot: UpdateStatus.Snapshot): String {
         UpdateStatus.CheckState.FAILED ->
             "The update check could not get an answer from GitHub, so whether a newer release exists is not known."
 
-        UpdateStatus.CheckState.COMPLETED -> snapshot.result?.message() ?: "The update check completed but reported nothing."
+        UpdateStatus.CheckState.COMPLETED ->
+            (snapshot.result?.message() ?: "The update check completed but reported nothing.") +
+                (snapshot.checkedAt?.let { " (As of ${it.toSeconds()}.)" } ?: "")
     }
     val install = when (snapshot.installState) {
         UpdateStatus.InstallState.INSTALLED ->
@@ -187,6 +222,9 @@ internal fun updateSummary(snapshot: UpdateStatus.Snapshot): String {
     }
     return if (install == null) check else "$check $install"
 }
+
+/** ISO 8601 UTC, to the second. */
+private fun Instant.toSeconds(): String = truncatedTo(ChronoUnit.SECONDS).toString()
 
 /** `NOT_ATTEMPTED` -> `notAttempted`; a single word is simply lower-cased. */
 private fun Enum<*>.camelCase(): String = name.lowercase()

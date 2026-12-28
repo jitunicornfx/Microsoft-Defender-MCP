@@ -12,6 +12,7 @@ import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.options.switch
 import com.github.ajalt.clikt.parameters.types.choice
 import com.github.ajalt.clikt.parameters.types.int
+import com.jitunicornfx.defender.mcp.tools.CustomIndicatorTools
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
@@ -31,6 +32,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.io.asSink
@@ -38,14 +40,26 @@ import kotlinx.io.asSource
 import kotlinx.io.buffered
 import java.io.File
 import java.io.InputStream
-import java.util.concurrent.atomic.AtomicBoolean
 import java.io.PrintStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
 
 const val DEFAULT_HTTP_HOST = "127.0.0.1"
 const val DEFAULT_HTTP_PORT = 3074
 const val STREAMABLE_HTTP_PATH = "/mcp"
 const val LEGACY_SSE_PATH = "/sse"
 internal const val HTTP_MAX_LIVE_SESSIONS = 32
+
+/**
+ * How long a Streamable HTTP session may go without a request before the SDK closes it. An open event
+ * stream does not count as one. The client's next call gets 404, which tells it to initialize again.
+ */
+internal val HTTP_SESSION_IDLE_TIMEOUT: Duration = 30.minutes
 
 internal enum class Transport { STDIO, HTTP }
 
@@ -74,9 +88,9 @@ class DefenderMcpCommand internal constructor(
         |
         |Several tenants: set ${Config.ENV_TENANTS}=contoso,fabrikam instead, then DEFENDER_<NAME>_TENANT_ID, DEFENDER_<NAME>_CLIENT_ID, DEFENDER_<NAME>_CLIENT_SECRET and optionally DEFENDER_<NAME>_CLOUD, DEFENDER_<NAME>_REGION, DEFENDER_<NAME>_ACCESS_LEVEL for each (names: lowercase letters, digits and '-'; '-' becomes '_' in variable names). Every tool then takes a 'tenant' argument, required unless ${Config.ENV_DEFAULT_TENANT} names one.
         |
-        |Optional: ${Config.ENV_CLOUD} (${CloudEnvironment.entries.joinToString("|") { it.code }}), ${Config.ENV_REGION} (${DefenderRegion.entries.joinToString("|") { it.code }}; default global https://api.security.microsoft.com), ${Config.ENV_ACCESS_LEVEL} (read-only|write|destructive), ${Config.ENV_CONFIRMATION} (elicit|none), ${Config.ENV_MAX_ACTIONS_PER_HOUR}, ${Config.ENV_MAX_CONCURRENT_REQUESTS}, ${Config.ENV_TIMEOUT_MS}, ${Config.ENV_MAX_RESPONSE_BYTES}, ${Config.ENV_MAX_RESULT_CHARS}, ${Config.ENV_TOOLS}.
+        |Optional: ${Config.ENV_CLOUD} (${CloudEnvironment.entries.joinToString("|") { it.code }}), ${Config.ENV_REGION} (${DefenderRegion.entries.joinToString("|") { it.code }}; default global https://api.security.microsoft.com), ${Config.ENV_ACCESS_LEVEL} (read-only|write|destructive), ${Config.ENV_CONFIRMATION} (elicit|none), ${Config.ENV_MAX_ACTIONS_PER_HOUR}, ${Config.ENV_MAX_CONTAINMENTS_PER_HOUR}, ${Config.ENV_PROTECTED_TAGS}, ${Config.ENV_MAX_CONCURRENT_REQUESTS}, ${Config.ENV_TIMEOUT_MS}, ${Config.ENV_MAX_RESPONSE_BYTES}, ${Config.ENV_MAX_RESULT_CHARS}, ${Config.ENV_TOOLS}.
         |
-        |Updates: on start the server checks GitHub for a newer release and, if one is published with a verified SHA-256 digest, installs it (restart to run it). ${Config.ENV_DISABLE_AUTO_UPDATE}=1 / --no-auto-update only reports it; ${Config.ENV_DISABLE_UPDATE_CHECK}=1 / --no-update-check skips the check.
+        |Updates: on start the server checks GitHub for a newer release and, if one is published with a verified SHA-256 digest, installs it (restart to run it). With --http the check repeats daily. ${Config.ENV_DISABLE_AUTO_UPDATE}=1 / --no-auto-update only reports it; ${Config.ENV_DISABLE_UPDATE_CHECK}=1 / --no-update-check skips the check.
         |
         |HTTP mode: ${Config.ENV_MCP_AUTH_TOKEN} (bearer token; mandatory and at least ${HttpSecurity.MIN_TOKEN_LENGTH} characters off loopback), ${Config.ENV_HTTP_ALLOWED_ORIGINS}.
         """.trimMargin()
@@ -110,7 +124,7 @@ class DefenderMcpCommand internal constructor(
         .help("Glob(s) of tool names to expose, e.g. 'defender_get_*'. Repeatable, comma-separated allowed.")
 
     private val noUpdateCheck: Boolean by option("--no-update-check").flag(default = false)
-        .help("Skip the startup check for a newer release (implies --no-auto-update). Same as ${Config.ENV_DISABLE_UPDATE_CHECK}=1.")
+        .help("Never check for a newer release (implies --no-auto-update). Same as ${Config.ENV_DISABLE_UPDATE_CHECK}=1.")
 
     private val noAutoUpdate: Boolean by option("--no-auto-update").flag(default = false)
         .help("Report a newer release but never download or install it. Same as ${Config.ENV_DISABLE_AUTO_UPDATE}=1.")
@@ -175,8 +189,18 @@ class DefenderMcpCommand internal constructor(
         }
         config.accessCapNotices().forEach { echo("[defender-mcp] WARNING: $it", err = true) }
         if (config.effectiveAccessLevel == AccessLevel.DESTRUCTIVE) {
-            echo("[defender-mcp] Access level 'destructive': bulk tagging, tag replacement and forensic collection are enabled.", err = true)
+            echo("[defender-mcp] Access level 'destructive' enables: ${destructiveAbilities(config)}.", err = true)
         }
+    }
+
+    /** Built from the tools actually selected, so it cannot drift from what the level switches on. */
+    private fun destructiveAbilities(config: Config): String {
+        val selected = ToolRegistry.select(config)
+        val abilities = selected.filter { it.access == AccessLevel.DESTRUCTIVE }.map { it.name } +
+            // A write-tier tool whose enforcing actions are checked per call.
+            selected.filter { it.name == CustomIndicatorTools.submitIndicator.name }
+                .map { "${it.name} with Block, BlockAndRemediate or Allowed" }
+        return abilities.ifEmpty { listOf("no selected tool") }.joinToString(", ")
     }
 
     /** Off loopback the bearer token is the only barrier to the Defender credentials; refuse a missing or weak one. */
@@ -263,16 +287,21 @@ internal fun describeTenants(config: Config): String =
 internal const val HTTP_NOTIFY_GRACE_MILLIS = 2_000L
 
 /**
- * One JVM shutdown hook that runs in a fixed order: first everything that closes the server (API clients,
- * the HTTP engine), then the final steps (applying a staged update). The JVM runs separate hooks
+ * One JVM shutdown hook that runs in a fixed order: first everything that closes the server, last
+ * registered first (the HTTP engine drains before the API clients its calls use are closed), then the
+ * final steps (applying a staged update). The JVM runs separate hooks
  * concurrently and in no order, so a staged JAR swap registered as its own hook could rewrite the JAR
  * while another hook is still loading classes from it.
  */
 internal object ShutdownSequence {
-    private val closers = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
-    private val finalSteps = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+    private enum class Phase { OPEN, CLOSING, FINISHING }
+
+    /** Guards [closers], [finalSteps] and [phase]; never held while a step runs. */
+    private val lock = Any()
+    private val closers = mutableListOf<() -> Unit>()
+    private val finalSteps = mutableListOf<() -> Unit>()
+    private var phase = Phase.OPEN
     private val registered = AtomicBoolean(false)
-    private val running = AtomicBoolean(false)
 
     /** Register the hook once. False if the JVM is already shutting down. */
     fun install(): Boolean = if (!registered.compareAndSet(false, true)) {
@@ -281,33 +310,69 @@ internal object ShutdownSequence {
         runCatching { Runtime.getRuntime().addShutdownHook(Thread(::run, "defender-mcp-shutdown")) }.isSuccess
     }
 
-    fun onClose(action: () -> Unit) {
-        closers += action
+    /** Add a closer; false when shutdown has already begun (it will not run). */
+    fun onClose(action: () -> Unit): Boolean = synchronized(lock) {
+        if (phase != Phase.OPEN) return false
+        closers.add(action)
     }
 
-    /** Add a final step; false when shutdown has already begun (the step will not run). */
-    fun atEnd(action: () -> Unit): Boolean {
-        if (running.get()) return false
-        finalSteps += action
-        return true
+    /**
+     * Add a final step; false when it is too late for it to run. A closer still may add one: that is how
+     * an install that finishes while the server closes gets applied.
+     */
+    fun atEnd(action: () -> Unit): Boolean = synchronized(lock) {
+        if (phase == Phase.FINISHING) return false
+        finalSteps.add(action)
     }
 
-    /** Run every closer, then every final step; each failure is contained. */
+    /** Run every closer, newest first, then every final step; each failure is contained. */
     internal fun run() {
-        if (!running.compareAndSet(false, true)) return
-        closers.forEach { runCatching { it() } }
-        finalSteps.forEach { runCatching { it() } }
+        val closing = synchronized(lock) {
+            if (phase != Phase.OPEN) return
+            phase = Phase.CLOSING
+            closers.reversed()
+        }
+        closing.forEach { runCatching { it() } }
+        val finishing = synchronized(lock) {
+            phase = Phase.FINISHING
+            finalSteps.toList()
+        }
+        finishing.forEach { runCatching { it() } }
     }
 
-    internal fun resetForTests() {
+    internal fun resetForTests() = synchronized(lock) {
         closers.clear()
         finalSteps.clear()
-        running.set(false)
+        phase = Phase.OPEN
     }
 }
 
-/** Guards [autoInstall] so a release is downloaded and installed at most once per process. */
-private val installAttempted = AtomicBoolean(false)
+/** Versions [autoInstall] has handled, so each release is downloaded and installed at most once per process. */
+internal val installAttempts: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+/** Longest shutdown waits for an install in progress to clean up, or to schedule its verified file. */
+private const val INSTALL_STOP_WAIT_MILLIS = 5_000L
+
+/** How often a long-running `--http` server repeats the update check, and how soon after one that got no answer. */
+internal const val UPDATE_RECHECK_MILLIS = 24L * 60 * 60 * 1000
+internal const val UPDATE_RECHECK_RETRY_MILLIS = 60L * 60 * 1000
+
+/** A verified update waiting to be swapped in as this process exits. */
+private class PendingSwap(val staged: File, val target: File, val outcome: UpdateInstaller.Outcome.Staged, val keepAlive: AutoCloseable) {
+    fun apply() {
+        // First: on Windows the keep-alive holds the stage open, which would block the swap.
+        runCatching { keepAlive.close() }
+        runCatching { UpdateInstaller.installStagedAtShutdown(staged, target, outcome.sha256, outcome.targetSha256) }
+    }
+
+    fun discard() {
+        runCatching { keepAlive.close() }
+        runCatching { staged.delete() }
+    }
+}
+
+/** At most one: a newer release staged later replaces the earlier one instead of racing it at exit. */
+private val pendingSwap = AtomicReference<PendingSwap?>(null)
 
 internal fun runServer(transport: Transport, host: String, port: Int, config: Config) {
     // Leftovers from an interrupted self-update (".new" staging files, ".bak") would accumulate beside the
@@ -333,7 +398,7 @@ internal fun runServer(transport: Transport, host: String, port: Int, config: Co
         }
         Transport.HTTP -> {
             val http = buildHttpRuntime(runtime, host, port)
-            // Stop the engine before any staged update rewrites the JAR it loads classes from.
+            // Runs before the runtime's closer above, so calls in flight can finish while the engine drains.
             ShutdownSequence.onClose { runCatching { http.engine.stop(500, 2_000) } }
             try {
                 http.engine.start(wait = true)
@@ -370,6 +435,28 @@ internal fun CoroutineScope.trackUpdateStatus(config: Config, check: Deferred<Up
 }
 
 /**
+ * Repeat the update check for as long as this scope lives, once [first] has reported: a `--http` server
+ * can run for weeks, and "up to date" is only as good as its date. Only the check repeats; a newer
+ * release is installed when the next session initializes, as at startup.
+ */
+internal fun CoroutineScope.repeatUpdateCheck(
+    first: Deferred<UpdateChecker.Result>,
+    intervalMillis: Long,
+    retryMillis: Long,
+    check: suspend () -> UpdateChecker.Result,
+    onAnswer: (UpdateChecker.Result) -> Unit,
+) = launch {
+    var answered = runCatching { first.await() }.getOrNull()?.answered ?: false
+    while (true) {
+        delay(if (answered) intervalMillis else retryMillis)
+        val result = runCatching { check() }.getOrNull()
+        answered = result?.answered ?: false
+        if (result != null) UpdateStatus.recordCheck(result)
+        if (result != null && result.answered) onAnswer(result)
+    }
+}
+
+/**
  * Install the release as soon as the check finishes (that needs no client), and tell [session] about it
  * once the session is initialized.
  *
@@ -401,48 +488,74 @@ internal fun CoroutineScope.notifyWhenInitialized(
  * Download, verify and install [result]'s release, unless automatic installation is off. Returns null
  * when nothing was attempted. On Windows the running JAR cannot be replaced, so the verified release is
  * staged and swapped in as the JVM exits.
+ *
+ * Shutdown, by the end of the session or by a signal, stops the download and waits for its partial file
+ * to be deleted. A download that was already verified is still scheduled for the swap.
+ *
+ * [target] and [install] are seams so tests never touch a real JAR or GitHub.
  */
-private suspend fun autoInstall(config: Config, result: UpdateChecker.Result): UpdateInstaller.Outcome? {
-    if (!installAttempted.compareAndSet(false, true)) return null
+internal suspend fun autoInstall(
+    config: Config,
+    result: UpdateChecker.Result,
+    target: File? = UpdateInstaller.runningJar(),
+    install: suspend (UpdateChecker.Result, Job) -> UpdateInstaller.Outcome = { release, job ->
+        UpdateInstaller.install(release, targetJar = target, cancelWith = job)
+    },
+): UpdateInstaller.Outcome? {
+    if (!installAttempts.add(result.latestVersion.orEmpty())) return null
     if (config.autoUpdateDisabled) {
         System.err.println("[defender-mcp] Automatic installation is disabled (${Config.ENV_DISABLE_AUTO_UPDATE} / --no-auto-update); update it manually.")
         UpdateStatus.markAutoInstallDisabled()
         return null
     }
-    val outcome = UpdateInstaller.install(result)
+    val attempt = Job(currentCoroutineContext()[Job])
+    val finished = CountDownLatch(1)
+    val watched = ShutdownSequence.onClose {
+        attempt.cancel()
+        finished.await(INSTALL_STOP_WAIT_MILLIS, TimeUnit.MILLISECONDS)
+    }
+    if (!watched) attempt.cancel()
+    try {
+        return install(result, attempt).also { completeInstall(it, target) }
+    } finally {
+        attempt.cancel()
+        finished.countDown()
+    }
+}
+
+/** The staged [version] vanished from disk: say so, and let the next check download it again. */
+internal fun stagedLost(version: String) {
+    installAttempts.remove(version)
+    UpdateStatus.markStagedLost()
+    System.err.println("[defender-mcp] Staged $version was removed from disk and will NOT be applied as this server exits.")
+}
+
+/** Record and log [outcome], and schedule a staged release to be swapped in at exit. Never suspends. */
+private fun completeInstall(outcome: UpdateInstaller.Outcome, target: File?) {
     UpdateStatus.recordInstall(outcome)
     when (outcome) {
         is UpdateInstaller.Outcome.Installed -> System.err.println("[defender-mcp] Installed ${outcome.version}; restart to run it.")
         is UpdateInstaller.Outcome.Staged -> {
             System.err.println("[defender-mcp] Staged ${outcome.version}; it will be applied as this server exits.")
             val staged = File(outcome.stagedPath)
-            val target = UpdateInstaller.runningJar()
             if (target != null) {
                 // The stage must survive until this process exits, while siblings started meanwhile sweep old stages.
-                val keepAlive = UpdateInstaller.keepStagedFresh(staged) {
-                    UpdateStatus.markStagedLost()
-                    System.err.println(
-                        "[defender-mcp] Staged ${outcome.version} was removed from disk and will NOT be applied as this server exits.",
-                    )
-                }
+                val keepAlive = UpdateInstaller.keepStagedFresh(staged) { stagedLost(outcome.version) }
+                pendingSwap.getAndSet(PendingSwap(staged, target, outcome, keepAlive))?.discard()
+                // The hook cannot be added once shutdown has begun, but an earlier one may be waiting for this.
+                ShutdownSequence.install()
                 // Applied after the server has closed (ShutdownSequence), never alongside other shutdown work.
-                val scheduled = ShutdownSequence.install() && ShutdownSequence.atEnd {
-                    // First: on Windows the keep-alive holds the stage open, which would block the swap.
-                    runCatching { keepAlive.close() }
-                    runCatching { UpdateInstaller.installStagedAtShutdown(staged, target, outcome.sha256, outcome.targetSha256) }
-                }
-                if (scheduled) {
+                if (ShutdownSequence.atEnd { pendingSwap.getAndSet(null)?.apply() }) {
                     UpdateStatus.markStagedAppliesOnExit()
                 } else {
-                    runCatching { keepAlive.close() }
-                    System.err.println("[defender-mcp] Shutting down already; ${outcome.version} remains staged at ${outcome.stagedPath}.")
+                    pendingSwap.getAndSet(null)?.discard()
+                    System.err.println("[defender-mcp] Shutting down already; the download of ${outcome.version} was discarded.")
                 }
             }
         }
         is UpdateInstaller.Outcome.Failed -> System.err.println("[defender-mcp] Automatic update did not complete: ${outcome.reason}")
         UpdateInstaller.Outcome.Skipped -> Unit
     }
-    return outcome
 }
 
 /**
@@ -495,6 +608,10 @@ internal fun buildHttpRuntime(
     maxLiveSessions: Int = HTTP_MAX_LIVE_SESSIONS,
     startCheck: CoroutineScope.(Config) -> Deferred<UpdateChecker.Result>? = { startUpdateCheck(it) },
     notifyGraceMillis: Long = HTTP_NOTIFY_GRACE_MILLIS,
+    repeatCheck: suspend () -> UpdateChecker.Result = { UpdateChecker.check() },
+    recheckMillis: Long = UPDATE_RECHECK_MILLIS,
+    recheckRetryMillis: Long = UPDATE_RECHECK_RETRY_MILLIS,
+    sessionIdleTimeout: Duration = HTTP_SESSION_IDLE_TIMEOUT,
 ): HttpRuntime {
     val config = runtime.config
     System.err.println("[defender-mcp] Serving over HTTP on $host:$port ($STREAMABLE_HTTP_PATH, legacy SSE $LEGACY_SSE_PATH).")
@@ -503,6 +620,9 @@ internal fun buildHttpRuntime(
     }
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val updateCheck = scope.startCheck(config).also { scope.trackUpdateStatus(config, it) }
+    // The newest answer of a repeated check; null while the first one is still the latest.
+    val latestResult = AtomicReference<UpdateChecker.Result?>(null)
+    if (updateCheck != null) scope.repeatUpdateCheck(updateCheck, recheckMillis, recheckRetryMillis, repeatCheck, latestResult::set)
     val governor = ServerGovernor(maxLiveSessions, scope)
     val engine = embeddedServer(CIO, host = host, port = port) {
         installTransportSecurity(
@@ -512,7 +632,8 @@ internal fun buildHttpRuntime(
             governor.admit(buildServer(runtime)).also { server ->
                 if (updateCheck != null) {
                     server.attachUpdateNotifier(scope) { session ->
-                        val result = runCatching { updateCheck.await() }.getOrNull()
+                        val first = runCatching { updateCheck.await() }.getOrNull()
+                        val result = latestResult.get() ?: first
                         if (result != null) {
                             delay(notifyGraceMillis) // see HTTP_NOTIFY_GRACE_MILLIS
                             server.notifyUpdateAvailable(session, result)
@@ -527,7 +648,11 @@ internal fun buildHttpRuntime(
         }
         // Host/Origin checks are done by installTransportSecurity, which also understands allow-listed
         // origins; the SDK's own localhost-only DNS-rebinding guard would contradict it.
-        mcpStreamableHttp(path = STREAMABLE_HTTP_PATH, enableDnsRebindingProtection = false) { newServer() }
+        mcpStreamableHttp(
+            path = STREAMABLE_HTTP_PATH,
+            enableDnsRebindingProtection = false,
+            sessionIdleTimeout = sessionIdleTimeout,
+        ) { newServer() }
         routing { legacySseTransport(LEGACY_SSE_PATH, newServer = newServer) }
     }
     return HttpRuntime(engine, governor, scope, runtime, updateCheck)

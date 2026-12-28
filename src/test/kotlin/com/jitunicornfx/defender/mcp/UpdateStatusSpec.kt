@@ -14,6 +14,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.time.Instant
 
 /**
  * [UpdateStatus] and the `update` object `defender_server_info` renders from it: the answer a client
@@ -25,6 +26,8 @@ class UpdateStatusSpec : FunSpec({
     afterEach { UpdateStatus.reset() }
 
     val available = UpdateChecker.Result(updateAvailable = true, currentVersion = "0.1.0", latestVersion = "9.9.9")
+
+    val checkedAt = Instant.parse("2026-01-02T03:04:05.678Z")
 
     fun info(): JsonObject = updateInfo(UpdateStatus.active)
     fun JsonObject.text(key: String): String? = this[key]?.jsonPrimitive?.content
@@ -58,12 +61,13 @@ class UpdateStatusSpec : FunSpec({
         }
 
         test("an available release is reported with its version") {
-            UpdateStatus.recordCheck(available)
+            UpdateStatus.recordCheck(available, at = checkedAt)
             val info = info()
             info.text("check") shouldBe "completed"
+            info.text("checkedAt") shouldBe "2026-01-02T03:04:05Z"
             info.text("latestRelease") shouldBe "9.9.9"
             info.text("updateAvailable") shouldBe "true"
-            info.text("summary") shouldBe available.message()
+            info.text("summary") shouldBe "${available.message()} (As of 2026-01-02T03:04:05Z.)"
             info.text("summary")!! shouldContain "9.9.9 (currently running 0.1.0)"
         }
 
@@ -106,6 +110,24 @@ class UpdateStatusSpec : FunSpec({
             UpdateStatus.markCheckDisabled()
             UpdateStatus.markCheckFailed()
             UpdateStatus.active.checkState shouldBe UpdateStatus.CheckState.DISABLED
+        }
+
+        test("a repeat without an answer keeps the last answer and its date; one with an answer replaces both") {
+            val upToDate = UpdateChecker.evaluate("""{"tag_name":"v0.1.0"}""", "0.1.0")
+            val noAnswer = UpdateChecker.evaluate(null, "0.1.0")
+            UpdateStatus.recordCheck(noAnswer, at = checkedAt)
+            info().text("check") shouldBe "failed"
+            info().text("checkedAt") shouldBe "2026-01-02T03:04:05Z"
+
+            UpdateStatus.recordCheck(upToDate, at = checkedAt.plusSeconds(10))
+            UpdateStatus.recordCheck(noAnswer, at = checkedAt.plusSeconds(20))
+            info().text("check") shouldBe "completed"
+            info().text("checkedAt") shouldBe "2026-01-02T03:04:15Z"
+            info().text("summary")!! shouldContain "is up to date. (As of 2026-01-02T03:04:15Z.)"
+
+            UpdateStatus.recordCheck(available, at = checkedAt.plusSeconds(30))
+            info().text("updateAvailable") shouldBe "true"
+            info().text("checkedAt") shouldBe "2026-01-02T03:04:35Z"
         }
 
         test("a pending check can fail") {
@@ -213,11 +235,31 @@ class UpdateStatusSpec : FunSpec({
             info().text("restartRequired") shouldBe "false"
         }
 
-        test("the summary joins the check sentence and the install sentence") {
+        test("a failed attempt at a later release does not hide one that a restart will run") {
+            UpdateStatus.recordInstall(UpdateInstaller.Outcome.Installed("9.9.9", "/x.jar"))
+            UpdateStatus.recordInstall(UpdateInstaller.Outcome.Skipped)
+            UpdateStatus.recordInstall(UpdateInstaller.Outcome.Failed("why"))
+            info().text("install") shouldBe "installed"
+            info().text("installedVersion") shouldBe "9.9.9"
+            info().text("restartRequired") shouldBe "true"
+            info().text("failureReason") shouldBe "why"
+        }
+
+        test("a failed attempt is forgotten when a different release appears") {
             UpdateStatus.recordCheck(available)
+            UpdateStatus.recordInstall(UpdateInstaller.Outcome.Failed("why"))
+            UpdateStatus.recordCheck(available)
+            info().text("install") shouldBe "failed"
+            UpdateStatus.recordCheck(available.copy(latestVersion = "10.0.0", latestRelease = "10.0.0"))
+            info().text("install") shouldBe "notAttempted"
+            info()["failureReason"].shouldBeNull()
+        }
+
+        test("the summary joins the check sentence and the install sentence") {
+            UpdateStatus.recordCheck(available, at = checkedAt)
             UpdateStatus.recordInstall(UpdateInstaller.Outcome.Installed("9.9.9", "/x.jar"))
             info().text("summary") shouldBe
-                "${available.message()} Version 9.9.9 has been installed. Restart the server to run it."
+                "${available.message()} (As of 2026-01-02T03:04:05Z.) Version 9.9.9 has been installed. Restart the server to run it."
         }
     }
 

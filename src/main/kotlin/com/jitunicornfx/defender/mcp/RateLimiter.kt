@@ -2,7 +2,7 @@ package com.jitunicornfx.defender.mcp
 
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** One rate rule: at most [permits] acquisitions in any rolling [windowMillis]. */
 data class RateRule(val permits: Int, val windowMillis: Long) {
@@ -13,16 +13,35 @@ data class RateRule(val permits: Int, val windowMillis: Long) {
 }
 
 /**
+ * Milliseconds from an arbitrary origin that never step back or jump. The limiters measure elapsed
+ * time only, so a wall-clock correction must neither stall calls nor clear their history early.
+ */
+internal val MONOTONIC_MILLIS: () -> Long = { System.nanoTime() / 1_000_000 }
+
+/**
+ * This server had no room for a request (by default, in its rate limiter) within the caller's maximum
+ * wait, so the request was not sent. The message is entirely server-authored.
+ */
+class QuotaWaitExceededException(
+    val retryAfterMillis: Long,
+    reason: String = "This server's local rate limiter, which keeps calls inside Defender's quotas, is out of room.",
+) : RuntimeException(
+    "$reason " +
+        "The request was NOT sent. Retry in ${(retryAfterMillis.coerceAtLeast(1) - 1) / 1000 + 1} seconds.",
+)
+
+/**
  * Coroutine-friendly sliding-window rate limiter.
  *
  * [acquire] suspends (never blocks a thread) until every [RateRule] has room, then records the call.
  * Waiters are served in order by the [Mutex], so a burst of tool calls drains at the permitted pace
- * instead of hammering the API into 429s. [clock] and [sleep] are injectable so tests run on virtual
+ * instead of hammering the API into 429s. The wait is bounded, time spent queueing included: a call that
+ * would run long after it was asked for (or approved) is refused instead. [clock] and [sleep] are injectable so tests run on virtual
  * time.
  */
 class SlidingWindowRateLimiter(
     rules: List<RateRule>,
-    private val clock: () -> Long = System::currentTimeMillis,
+    private val clock: () -> Long = MONOTONIC_MILLIS,
     private val sleep: suspend (Long) -> Unit = { delay(it) },
 ) {
     private val rules = rules.sortedBy { it.windowMillis }
@@ -31,13 +50,33 @@ class SlidingWindowRateLimiter(
     private val history = ArrayDeque<Long>()
     private val mutex = Mutex()
 
+    /** When the waiter now holding [mutex] gets its permit; nobody queued behind it can be served sooner. */
+    @Volatile
+    private var servedAt: Long? = null
+
     init {
         require(rules.isNotEmpty()) { "at least one rule is required" }
     }
 
-    /** Suspend until a permit is available under every rule, then take it. */
-    suspend fun acquire() {
-        mutex.withLock {
+    /**
+     * Suspend until a permit is available under every rule, then take it.
+     *
+     * @throws QuotaWaitExceededException when that would take longer than [maxWaitMillis]; no permit is taken.
+     */
+    suspend fun acquire(maxWaitMillis: Long = DEFAULT_MAX_WAIT_MILLIS) {
+        val start = clock()
+        servedAt?.let { if (it - start > maxWaitMillis) throw QuotaWaitExceededException(it - start) }
+        // A flag, not the block's result: the timeout can fire just after the lock was taken.
+        var locked = false
+        try {
+            locked = mutex.tryLock()
+            if (!locked) {
+                withTimeoutOrNull(maxWaitMillis) {
+                    mutex.lock()
+                    locked = true
+                }
+            }
+            if (!locked) throw QuotaWaitExceededException((servedAt ?: clock()) - clock())
             while (true) {
                 val now = clock()
                 prune(now)
@@ -46,7 +85,14 @@ class SlidingWindowRateLimiter(
                     history.addLast(now)
                     return
                 }
+                if (now - start + wait > maxWaitMillis) throw QuotaWaitExceededException(wait)
+                servedAt = now + wait
                 sleep(wait)
+            }
+        } finally {
+            if (locked) {
+                servedAt = null
+                mutex.unlock()
             }
         }
     }
@@ -76,12 +122,15 @@ class SlidingWindowRateLimiter(
     internal fun recorded(): Int = history.size
 
     companion object {
+        /** Long enough to outlast a per-minute rule, but not an hourly one. */
+        const val DEFAULT_MAX_WAIT_MILLIS = 75_000L
+
         /** Defender for Endpoint's general limit: 100 calls per minute and 1500 per hour. */
-        fun defenderDefault(clock: () -> Long = System::currentTimeMillis, sleep: suspend (Long) -> Unit = { delay(it) }) =
+        fun defenderDefault(clock: () -> Long = MONOTONIC_MILLIS, sleep: suspend (Long) -> Unit = { delay(it) }) =
             SlidingWindowRateLimiter(listOf(RateRule(100, 60_000), RateRule(1_500, 3_600_000)), clock, sleep)
 
         /** Advanced hunting: 45 calls per minute and 1500 per hour. */
-        fun advancedHunting(clock: () -> Long = System::currentTimeMillis, sleep: suspend (Long) -> Unit = { delay(it) }) =
+        fun advancedHunting(clock: () -> Long = MONOTONIC_MILLIS, sleep: suspend (Long) -> Unit = { delay(it) }) =
             SlidingWindowRateLimiter(listOf(RateRule(45, 60_000), RateRule(1_500, 3_600_000)), clock, sleep)
     }
 }
@@ -94,7 +143,7 @@ class SlidingWindowRateLimiter(
 class ActionBudget(
     private val maxPerWindow: Int,
     private val windowMillis: Long = 3_600_000,
-    private val clock: () -> Long = System::currentTimeMillis,
+    private val clock: () -> Long = MONOTONIC_MILLIS,
 ) {
     /** One taken permit; identity matters, so concurrent callers each release their own. */
     class Permit internal constructor(internal val at: Long)

@@ -142,6 +142,9 @@ object UpdateChecker {
          */
         val latestRelease: String? = latestVersion,
     ) {
+        /** Whether GitHub gave a usable answer at all. */
+        val answered: Boolean get() = updateAvailable || latestRelease != null
+
         /** The message surfaced to the MCP client. */
         fun message(): String =
             if (updateAvailable) {

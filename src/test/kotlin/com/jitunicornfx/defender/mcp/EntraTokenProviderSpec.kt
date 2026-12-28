@@ -11,12 +11,15 @@ import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldNotContain
+import io.kotest.matchers.types.shouldBeInstanceOf
 import io.kotest.property.Arb
 import io.kotest.property.arbitrary.string
 import io.kotest.property.checkAll
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.network.sockets.ConnectTimeoutException
+import io.ktor.client.plugins.HttpRequestTimeoutException
 import io.ktor.client.request.HttpRequestData
 import io.ktor.client.request.forms.FormDataContent
 import io.ktor.http.ContentType
@@ -25,6 +28,8 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -36,6 +41,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
@@ -70,7 +76,8 @@ private fun provider(
     clock: Clock = Clock(),
     config: Config = testConfig(),
     skew: Long = 5 * 60_000L,
-) = EntraTokenProvider(config, HttpClient(endpoint.engine), clock.fn, skew)
+    sleep: suspend (Long) -> Unit = {},
+) = EntraTokenProvider(config, HttpClient(endpoint.engine), clock.fn, skew, sleep)
 
 private fun failure(status: Int, body: String) = TokenReply(HttpStatusCode.fromValue(status), body)
 
@@ -139,8 +146,8 @@ class EntraTokenProviderSpec : FunSpec({
             val p = provider(ep)
             p.token(SCOPE)
             p.token(GRAPH_SCOPE)
-            p.invalidate("never-requested")
-            p.invalidate(SCOPE)
+            p.invalidate("never-requested", "token-number-1-abcdefghijk")
+            p.invalidate(SCOPE, "token-number-1-abcdefghijk")
             p.token(SCOPE) shouldBe "token-number-3-abcdefghijk"
             p.token(GRAPH_SCOPE) shouldBe "token-number-2-abcdefghijk"
             ep.requests shouldHaveSize 3
@@ -228,11 +235,22 @@ class EntraTokenProviderSpec : FunSpec({
 
         test("a failed acquisition is not cached; the next call tries again") {
             val ep = TokenEndpoint { _, n ->
-                if (n == 1) failure(503, "{}") else ok("token-number-$n-abcdefghijk")
+                if (n <= 3) failure(503, "{}") else ok("token-number-$n-abcdefghijk")
             }
             val p = provider(ep)
             shouldThrow<TokenAcquisitionException> { p.token(SCOPE) }
-            p.token(SCOPE) shouldBe "token-number-2-abcdefghijk"
+            p.token(SCOPE) shouldBe "token-number-4-abcdefghijk"
+        }
+
+        test("a late 401 for an old token keeps the token refreshed meanwhile") {
+            val ep = TokenEndpoint()
+            val p = provider(ep)
+            val old = p.token(SCOPE)
+            p.invalidate(SCOPE, old)
+            val new = p.token(SCOPE)
+            p.invalidate(SCOPE, old)
+            p.token(SCOPE) shouldBe new
+            ep.requests shouldHaveSize 2
         }
 
         test("a status below 200 is treated as a refusal") {
@@ -431,6 +449,80 @@ class EntraTokenProviderSpec : FunSpec({
             // object value throws IllegalArgumentException instead of defaulting to one hour.
             val ep = TokenEndpoint { _, _ -> TokenReply(body = """{"access_token":"abcdefghijklmnopqrstuvwxyz","expires_in":[1]}""") }
             provider(ep).token(SCOPE) shouldBe "abcdefghijklmnopqrstuvwxyz"
+        }
+    }
+
+    context("transient failures") {
+        withData(nameFn = { "HTTP $it is retried with a short backoff" }, 429, 500, 503) { status ->
+            val sleeps = mutableListOf<Long>()
+            val ep = TokenEndpoint { _, n -> if (n <= 2) failure(status, "{}") else ok("token-number-$n-abcdefghijk") }
+            provider(ep, sleep = { sleeps += it }).token(SCOPE) shouldBe "token-number-3-abcdefghijk"
+            sleeps shouldBe listOf(500L, 1_000L)
+        }
+
+        test("a dropped connection is retried") {
+            val ep = TokenEndpoint { _, n -> if (n == 1) throw IOException("connection reset") else ok("token-number-$n-abcdefghijk") }
+            provider(ep).token(SCOPE) shouldBe "token-number-2-abcdefghijk"
+        }
+
+        test("retries are bounded") {
+            val ep = TokenEndpoint { _, _ -> failure(503, "{}") }
+            shouldThrow<TokenAcquisitionException> { provider(ep).token(SCOPE) }
+            ep.requests shouldHaveSize 3
+        }
+
+        withData(nameFn = { "HTTP $it is a refusal, not retried" }, 400, 401, 403) { status ->
+            val ep = TokenEndpoint { _, _ -> failure(status, "{}") }
+            shouldThrow<TokenAcquisitionException> { provider(ep).token(SCOPE) }
+            ep.requests shouldHaveSize 1
+        }
+
+        withData(
+            nameFn = { "${it::class.simpleName} is not retried" },
+            HttpRequestTimeoutException("https://login.microsoftonline.com", 1_000L),
+            ConnectTimeoutException("connect timeout"),
+            SocketTimeoutException("read timed out"),
+        ) { timeout ->
+            val ep = TokenEndpoint { _, _ -> throw timeout }
+            shouldThrow<TokenAcquisitionException> { provider(ep).token(SCOPE) }
+            ep.requests shouldHaveSize 1
+        }
+
+        test("a short Retry-After is honoured and a long one is not waited for") {
+            suspend fun run(retryAfter: String): Pair<List<Long>, Int> {
+                val sleeps = mutableListOf<Long>()
+                var calls = 0
+                val engine = MockEngine {
+                    calls++
+                    respond("{}", HttpStatusCode.TooManyRequests, headersOf(HttpHeaders.RetryAfter, retryAfter))
+                }
+                val p = EntraTokenProvider(testConfig(), HttpClient(engine), sleep = { sleeps += it })
+                shouldThrow<TokenAcquisitionException> { p.token(SCOPE) }
+                return sleeps to calls
+            }
+            run("5") shouldBe (listOf(5_000L, 5_000L) to 3)
+            run("6") shouldBe (emptyList<Long>() to 1)
+        }
+
+        test("callers waiting on a failing request share its failure; a later call tries afresh") {
+            val gate = CompletableDeferred<Unit>()
+            val ep = TokenEndpoint { _, n ->
+                if (n == 1) {
+                    gate.await()
+                    failure(401, """{"error":"invalid_client"}""")
+                } else {
+                    ok("token-number-$n-abcdefghijk")
+                }
+            }
+            val p = provider(ep)
+            coroutineScope {
+                val callers = List(5) { async(start = CoroutineStart.UNDISPATCHED) { runCatching { p.token(SCOPE) } } }
+                gate.complete(Unit)
+                val messages = callers.awaitAll().map { it.exceptionOrNull().shouldBeInstanceOf<TokenAcquisitionException>().message }
+                messages.toSet() shouldHaveSize 1
+            }
+            ep.requests shouldHaveSize 1
+            p.token(SCOPE) shouldBe "token-number-2-abcdefghijk"
         }
     }
 

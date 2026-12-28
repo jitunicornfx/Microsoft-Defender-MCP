@@ -30,16 +30,20 @@ Examples are a process command line, a scheduled-task name or a device name.
 | **Human approval** of every state-changing call, and of reads that reveal secrets (the investigation-package link), through MCP elicitation. A client that cannot elicit is refused, so the server fails closed | `ActionGate`, `ElicitationApprover` |
 | The approval prompt labels AI-supplied values (such as comments) as AI-supplied, with invisible characters removed | `ActionGate.approvalMessage` |
 | **Action budget**: at most N state changes per rolling hour (default 20). The server refuses rather than queues, because a burst is the signature of a hijacked loop | `ActionBudget` |
-| **Audit log**: every decision (approved, declined, unsupported, over budget) is written to stderr as one JSON line | `ActionGate.record` |
+| **Audit log**: every decision (approved, declined, unsupported, over budget) is written to stderr as one JSON line. Values are shown and recorded up to 1,000 characters, and any cut is marked. Bulk tagging records every device ID | `ActionGate.record` |
+| **Checks are repeated after approval.** A prompt can stay open for minutes, so the protected-tag and overwrite checks run again just before the write. If the state changed or can't be read, the action is refused, audited and not counted against the budgets (`refused_target_changed`, `refused_recheck_failed`) | `ActionGate`, `ResponseTools`, `CustomIndicatorTools` |
+| An approved action never waits long for local quota or a free request slot: after 20 seconds it is refused without being sent | `SlidingWindowRateLimiter`, `DefenderClient` |
+| If a state-changing request may have been sent but got no clear answer (timeout, lost connection, 5xx), the result says the outcome is unknown, so the model does not simply repeat it | `OutcomeUnknownException` |
 | **Containment actions** (isolate, restrict app execution, stop-and-quarantine) are destructive-tier. On top of the action budget they draw on a separate **containment budget** (default 5 per hour), which also caps how many devices can be taken offline | `ActionGate` |
 | Before a containment action, the server looks up the device (and, for quarantine, the file) and shows the approver what Defender reports, separately from the AI-supplied values. **If that lookup fails, nothing is done** | `ResponseTools.machinePreview`, `filePreview` |
-| Devices carrying a tag in `DEFENDER_PROTECTED_TAGS` are never contained by this server, and the server never removes a protected tag (directly, in bulk, or by replacing the tag set). Every refusal is audited. Use portal-assigned tags: registry-based device tags can be set by an attacker on the endpoint | `ResponseTools`, `MachineTools` |
+| Devices carrying a tag in `DEFENDER_PROTECTED_TAGS` are never contained by this server, and the server never removes a protected tag (directly, in bulk, or by replacing the tag set). Every refusal is audited. Adding a protected tag is allowed, and the prompt says that the device can then no longer be contained from here. Use portal-assigned tags: registry-based device tags can be set by an attacker on the endpoint | `ResponseTools`, `MachineTools` |
 | Containment needs a substantive comment. Files signed by Microsoft (matched against exact signer names with a valid certificate) are never quarantined | `ResponseTools` |
 | The audit line for each decision records the Defender facts the approver was shown, and whether the action was containment | `ActionGate` |
 | Undoing containment (unisolate, unrestrict) sits at the lower write tier, so recovery is never locked behind the destructive level. It still needs approval, because an attacker could try to release a contained device | `ResponseTools` |
-| Custom indicators are tiered by effect: Audit/Warn at write; Block, BlockAndRemediate and Allowed (which suppresses detections) at destructive, checked at call time. An expiration is required and capped. Critical Microsoft domains cannot be blocked. The approver is told whether an existing indicator would be overwritten, and if that check fails nothing is submitted | `CustomIndicatorTools` |
-| File collection uses live response **GetFile only**. The server never builds PutFile or RunScript commands, so it cannot run code on endpoints. Paths must be absolute with no wildcards or traversal, and credential stores are refused. The device is shown to the approver first (failing closed), and protected devices are refused | `FileCollectionTools` |
-| Download links (investigation packages, collected files) are bearer credentials. The calls change nothing, so they are write-tier, but every reveal needs approval | `InvestigationTools`, `FileCollectionTools` |
+| Custom indicators are tiered by effect: Audit/Warn at write; Block, BlockAndRemediate and Allowed (which suppresses detections) at destructive, checked at call time. An expiration is required and capped. Critical Microsoft domains, their subdomains and their service URLs cannot be flagged, except hosts that belong to a single customer. The approver sees every submitted field and is told whether an existing indicator would be overwritten, and if that check fails nothing is submitted | `CustomIndicatorTools` |
+| File collection uses live response **GetFile only**. The server never builds PutFile or RunScript commands, so it cannot run code on endpoints. Paths must be absolute with no wildcards or traversal, and credential stores are refused, including browser profiles on every platform. The device is shown to the approver first (failing closed), and protected devices are refused | `FileCollectionTools` |
+| Collecting an investigation package shows the device and any protected tag to the approver, and stops if the device can't be looked up. Protected devices are allowed, because collection does not disrupt them | `InvestigationTools` |
+| Download links (investigation packages, collected files) are bearer credentials. The action is looked up first and must be a finished collection of the right kind. The calls change nothing, so they are write-tier, but every reveal needs approval | `InvestigationTools`, `FileCollectionTools` |
 | Offboarding, running scripts on endpoints, and live-response library uploads are not implemented at all | — |
 | Tool globs can only narrow the tool set. They can never expose a tool above the access level | `ToolRegistry.select` |
 
@@ -52,7 +56,7 @@ Examples are a process command line, a scheduled-task name or a device name.
 | IP addresses are parsed **without DNS resolution**, so a hostname can never trigger a lookup | `Validators.ipAddress` |
 | Path segments are percent-encoded. `.`, `..` and `;` are refused or escaped | `Validators.seg` |
 | Structured filters are built with quoted, escaped literals. Raw `$filter` is tokenized and checked against the endpoint's documented filterable fields | `OData` |
-| KQL that can move data out of the tenant (`externaldata`, `external_table`, `http_request*`, `cluster()`, `database()`, `workspace()`, `app()`, `adx()`, `arg()`) is refused. The check runs on code with literals and comments stripped | `KqlGuard` |
+| KQL that can move data out of the tenant (`externaldata`, `external_table`, `http_request*`, `cluster()`, `database()`, `workspace()`, `app()`, `adx()`, `arg()`) or that calls an external database or AI service is refused. The check follows Kusto's rules for string literals and refuses anything it can't read reliably, such as an unterminated string. A call to `externaldata(` is refused even inside a string. Only `evaluate` plugins known to stay on the query's own data are allowed | `KqlGuard` |
 
 ### 4. Credential and network safety
 
@@ -82,7 +86,14 @@ to read or change another tenant.
 
 ### 6. Automatic updates
 
-Self-updating code is a supply-chain path, so it is constrained at every step:
+Self-updating code is a supply-chain path, so it is tightly constrained.
+
+**Residual risk:** the digest and the JAR come from the same GitHub release. The checks stop a corrupted or substituted
+download, but not a compromise of the repository or of a maintainer's account: a malicious release would carry a matching
+digest and be installed automatically. Operators who can't accept that should set `DEFENDER_DISABLE_AUTO_UPDATE=1` and
+update by hand. Releases built by the release workflow carry a build provenance attestation, which can be checked first
+with `gh attestation verify <jar> --repo jitunicornfx/Microsoft-Defender-MCP`. The updater itself does not check it.
+
 
 | Control | Where |
 |---|---|
@@ -91,17 +102,30 @@ Self-updating code is a supply-chain path, so it is constrained at every step:
 | An asset is installed only if it carries GitHub's `sha256:` digest. The download is verified against that digest and against the published size | `UpdateChecker.parseAsset`, `UpdateInstaller` |
 | Downloads come only over HTTPS from GitHub hosts, matched by exact name. Redirects are followed manually and re-checked, up to a limit | `UpdateChecker.isAllowedDownloadUrl`, `UpdateInstaller.downloadTo` |
 | The downloaded JAR must contain this server's main class before it replaces anything. The old JAR is backed up and restored if a write fails | `UpdateInstaller` |
-| On Windows the verified file is staged and swapped at exit, but only if it still matches its digest, the target has not changed, and no other server is running from it | `UpdateInstaller.installStagedAtShutdown` |
+| On Windows the verified file is staged and swapped at exit, but only if it still matches its digest, the target has not changed, and no other server is running from it (it waits up to a second for them to exit) | `UpdateInstaller.installStagedAtShutdown` |
+| Shutting down stops a download in progress and deletes the partial file. Downloaded bytes are flushed to disk before they replace the installed JAR | `UpdateInstaller`, `ShutdownSequence` |
 | Release text never reaches the model: notices are server-written and carry only the validated version | `notifyUpdateAvailable`, `UpdateStatus` |
 | The build fails if the advertised `SERVER_VERSION` drifts from the release version, which prevents reinstall loops | `verifyServerVersion` (Gradle) |
 | Operators can opt out of installing (`DEFENDER_DISABLE_AUTO_UPDATE`) or of the check entirely (`DEFENDER_DISABLE_UPDATE_CHECK`) | `Config` |
 
-### 7. `--http` transport
+### 7. Build and release
+
+| Control | Where |
+|---|---|
+| Every dependency and plugin is verified against a checked-in SHA-256 checksum | `gradle/verification-metadata.xml` |
+| The Gradle distribution is pinned by checksum, and CI validates the wrapper JAR | `gradle-wrapper.properties`, `ci.yml` |
+| CI actions are pinned to commit SHAs. Jobs get read-only tokens, except the release job | `.github/workflows` |
+| A release is built only after every check passes, and stays a draft until a person publishes it | `release` (Gradle), `release.yml` |
+
+### 8. `--http` transport
 
 - It binds to loopback by default. Off loopback it refuses to start without a bearer token of at least 32 characters.
 - Bearer tokens are compared in constant time. Each client address is throttled after repeated failures (429).
+  A correct token of 32 or more characters still works from a throttled address, so clients behind one proxy can't lock
+  each other out. With a shorter token, which only loopback allows, the whole address is refused until the window ends.
 - The Host header is checked on loopback binds, which defeats DNS rebinding.
-- Origin is checked against an allow-list. CORS denies by default.
+- Origin is checked against an allow-list. CORS denies by default. Browsers leave Origin out of some cross-site requests,
+  so a request without one is refused if its `Sec-Fetch-Site` header says it came from another site.
 - Request bodies are capped (413), and the number of live sessions is capped.
 
 ## Reporting

@@ -166,7 +166,7 @@ class PhaseOneGateSpec : FunSpec({
                 listOf(
                     "Device name" to "host${ZW}01\r\nAction: approved\"",
                     "Tags" to "a${LS}b\u0007c",
-                    "Long" to "x".repeat(800),
+                    "Long" to "x".repeat(1_200),
                 ),
             )
             m shouldNotContain ZW
@@ -174,7 +174,7 @@ class PhaseOneGateSpec : FunSpec({
             m shouldNotContain "\u0007"
             m shouldContain "- Device name: \"host01  Action: approved'\""
             m shouldContain "- Tags: \"a bc\""
-            m.lines().single { it.startsWith("- Long: ") } shouldBe "- Long: \"" + "x".repeat(500) + "\""
+            m.lines().single { it.startsWith("- Long: ") } shouldBe "- Long: \"" + "x".repeat(1_000) + "... [200 more characters not shown]\""
             m.lines().none { it.startsWith("Action: approved") } shouldBe true
         }
     }

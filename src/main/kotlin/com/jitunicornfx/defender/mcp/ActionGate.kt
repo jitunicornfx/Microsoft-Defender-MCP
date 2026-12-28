@@ -10,6 +10,8 @@ import io.modelcontextprotocol.kotlin.sdk.types.ElicitResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.time.Instant
@@ -106,6 +108,10 @@ class ActionGate(
      *   the human separately from the AI-supplied [details] and labelled as reported by Defender.
      * @param containment the action takes a device or user out of service; it also draws on the
      *   containment budget.
+     * @param auditLists complete lists for the audit line only, recorded unclipped as JSON arrays: what the
+     *   prompt can only summarize (e.g. 500 device IDs) must still be reconstructable afterwards.
+     * @param onApproved receives, on approval, the function that gives the budget permits back. Call it only when
+     *   the approved action is known never to have reached the API.
      */
     suspend fun authorize(
         tool: String,
@@ -114,10 +120,13 @@ class ActionGate(
         approver: Approver,
         facts: List<Pair<String, String>> = emptyList(),
         containment: Boolean = false,
+        auditLists: Map<String, List<String>> = emptyMap(),
+        onApproved: (release: () -> Unit) -> Unit = {},
     ): CallToolResult? {
+        fun record(outcome: String) = record(tool, outcome, summary, details, facts, containment, auditLists)
         val permit = budget.tryAcquire()
         if (permit == null) {
-            record(tool, "refused_budget", summary, details, facts, containment)
+            record("refused_budget")
             return errorResult(
                 "Refused: the state-change budget of ${budget.limit} actions per hour is exhausted. This brake exists " +
                     "to stop runaway or manipulated automation. Ask the human operator to review recent actions; the " +
@@ -127,7 +136,7 @@ class ActionGate(
         val containmentPermit = if (containment) {
             containmentBudget.tryAcquire() ?: run {
                 budget.release(permit)
-                record(tool, "refused_containment_budget", summary, details, facts, containment)
+                record("refused_containment_budget")
                 return errorResult(
                     "Refused: the containment budget of ${containmentBudget.limit} isolations/restrictions/quarantines per hour " +
                         "is exhausted. Mass containment is the signature of manipulated automation; the operator should review " +
@@ -142,7 +151,8 @@ class ActionGate(
             containmentPermit?.let(containmentBudget::release)
         }
         if (mode == ConfirmationMode.NONE) {
-            record(tool, "approved_unattended", summary, details, facts, containment)
+            record("approved_unattended")
+            onApproved(::releaseAll)
             return null
         }
         val outcome = try {
@@ -152,11 +162,12 @@ class ActionGate(
             throw e
         }
         if (outcome == ApprovalOutcome.APPROVED) {
-            record(tool, "approved", summary, details, facts, containment)
+            record("approved")
+            onApproved(::releaseAll)
             return null
         }
         releaseAll()
-        record(tool, outcome.name.lowercase(), summary, details, facts, containment)
+        record(outcome.name.lowercase())
         return errorResult(
             when (outcome) {
                 ApprovalOutcome.DECLINED ->
@@ -172,8 +183,9 @@ class ActionGate(
     }
 
     /**
-     * Audit a refusal decided by a tool before approval was even requested (e.g. a protected device),
-     * so a SOC can see every attempt, including ones the server stopped on its own.
+     * Audit a refusal decided by a tool itself, before approval was requested (e.g. a protected device) or
+     * after it (the target changed while the prompt was open), so a SOC can see every
+     * attempt, including ones the server stopped on its own.
      */
     fun recordRefusal(tool: String, outcome: String, summary: String, details: List<Pair<String, String>>) =
         record(tool, outcome, summary, details)
@@ -185,6 +197,7 @@ class ActionGate(
         details: List<Pair<String, String>>,
         facts: List<Pair<String, String>> = emptyList(),
         containment: Boolean = false,
+        auditLists: Map<String, List<String>> = emptyMap(),
     ) {
         val line = buildJsonObject {
             put("ts", now().toString())
@@ -193,22 +206,28 @@ class ActionGate(
             put("outcome", outcome)
             put("summary", summary)
             if (containment) put("containment", true)
-            put("details", buildJsonObject { details.forEach { (k, v) -> put(k, PromptShield.scrub(v).take(MAX_DETAIL)) } })
+            put("details", buildJsonObject { details.forEach { (k, v) -> put(k, clip(PromptShield.scrub(v))) } })
             // What the approver was shown about the target, so a review can reconstruct the decision.
             if (facts.isNotEmpty()) {
-                put("facts", buildJsonObject { facts.forEach { (k, v) -> put(k, PromptShield.scrub(v).take(MAX_DETAIL)) } })
+                put("facts", buildJsonObject { facts.forEach { (k, v) -> put(k, clip(PromptShield.scrub(v))) } })
             }
+            auditLists.forEach { (k, items) -> put(k, buildJsonArray { items.forEach { add(PromptShield.scrub(it)) } }) }
         }
         runCatching { audit.record("[defender-mcp] AUDIT " + JsonCodec.compact.encodeToString(kotlinx.serialization.json.JsonObject.serializer(), line)) }
     }
 
     companion object {
-        private const val MAX_DETAIL = 500
+        /** Large enough for the longest free text a tool accepts, so an approver sees all of it. */
+        internal const val MAX_DETAIL = Validators.MAX_COMMENT_LENGTH
         private val LINE_BREAKS = Regex("[\\r\\n\\u000B\\u000C\\u0085\\u2028\\u2029]")
+
+        /** [value] cut to [MAX_DETAIL], saying so: a silently cut value would look complete to the approver. */
+        private fun clip(value: String): String =
+            if (value.length <= MAX_DETAIL) value else value.take(MAX_DETAIL) + "... [${value.length - MAX_DETAIL} more characters not shown]"
 
         /** A value forced onto one line, with quotes replaced so it cannot close its own quotation. */
         internal fun oneLine(value: String): String =
-            PromptShield.scrub(LINE_BREAKS.replace(value, " ")).replace('"', '\'').take(MAX_DETAIL)
+            clip(PromptShield.scrub(LINE_BREAKS.replace(value, " ")).replace('"', '\''))
 
         /**
          * The prompt shown to the human. Values come from the model (validated, but a comment is free

@@ -1,15 +1,22 @@
 package com.jitunicornfx.defender.mcp.tools
 
 import com.jitunicornfx.defender.mcp.AccessLevel
+import com.jitunicornfx.defender.mcp.JsonCodec
 import com.jitunicornfx.defender.mcp.OData
 import com.jitunicornfx.defender.mcp.RateBucket
 import com.jitunicornfx.defender.mcp.ToolSpec
 import com.jitunicornfx.defender.mcp.Validators
+import com.jitunicornfx.defender.mcp.errorResult
 import com.jitunicornfx.defender.mcp.tool
+import com.jitunicornfx.defender.mcp.tools.ResponseTools.machinePreview
 import io.ktor.http.HttpMethod
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 /** Automated investigation and response (AIR): investigations and investigation packages. */
 object InvestigationTools {
+    const val MIN_COMMENT = ResponseTools.MIN_CONTAINMENT_COMMENT
     val FILTER_FIELDS = setOf("startTime", "id", "state", "machineId", "triggeringAlertId")
 
     val listInvestigations: ToolSpec = tool(
@@ -71,17 +78,24 @@ object InvestigationTools {
         destructive = false,
         params = {
             string("machine_id", "Device to collect from (40-hex device ID).", required = true, pattern = Patterns.MACHINE_ID)
-            string("comment", "Why the package is being collected (recorded in Defender).", required = true, maxLength = Validators.MAX_COMMENT_LENGTH)
+            string("comment", "Why the package is being collected (at least $MIN_COMMENT characters; recorded in Defender).", required = true, maxLength = Validators.MAX_COMMENT_LENGTH)
         },
     ) {
         val machineId = Validators.machineId(args.string("machine_id"))
         val comment = Validators.comment(args.string("comment"))
+        require(comment.length >= MIN_COMMENT) { "comment must explain the collection in at least $MIN_COMMENT characters." }
+        // Forensics on a protected device is legitimate, so the approver is told about the tag rather than refused.
+        val preview = machinePreview(machineId, enforce = true, refuseProtected = false, purpose = "package collection")
+        if (preview is ResponseTools.Preview.Refused) return@tool preview.result
         authorize(
             "Collect a forensic investigation package from device $machineId",
             listOf("Device ID" to machineId, "Comment" to comment),
+            facts = (preview as ResponseTools.Preview.Ready).facts,
         )?.let { return@tool it }
         render(client.request(HttpMethod.Post, "/api/machines/${seg(machineId)}/collectInvestigationPackage", body = jsonOf("Comment" to comment)))
     }
+
+    private fun JsonObject.text(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
 
     val getInvestigationPackageUri: ToolSpec = tool(
         name = "defender_get_investigation_package_uri",
@@ -94,9 +108,25 @@ object InvestigationTools {
         params = { string("action_id", "Machine action ID returned by defender_collect_investigation_package.", required = true, pattern = Patterns.GUID) },
     ) {
         val actionId = Validators.guid(args.string("action_id"), "action_id")
+        // Look the action up first and fail closed, so the approver sees whose forensic data the link opens.
+        val lookup = client.get("/api/machineactions/${seg(actionId)}")
+        val action = (if (lookup.ok) runCatching { JsonCodec.compact.parseToJsonElement(lookup.text) as? JsonObject }.getOrNull() else null)
+            ?: return@tool errorResult("Refused: machine action $actionId could not be looked up, so nothing is revealed.")
+        if (!action.text("type").equals("CollectInvestigationPackage", ignoreCase = true)) {
+            return@tool errorResult("Refused: machine action $actionId is not an investigation package collection, so this tool does not reveal its results.")
+        }
+        if (!action.text("status").equals("Succeeded", ignoreCase = true)) {
+            return@tool errorResult("The collection has not succeeded yet (status: ${action.text("status")?.take(20) ?: "unknown"}); poll defender_get_machine_action.")
+        }
         authorize(
             "Reveal the download link for investigation package (machine action $actionId)",
             listOf("Machine action ID" to actionId),
+            facts = listOfNotNull(
+                action.text("computerDnsName")?.let { "Device name" to it },
+                action.text("machineId")?.let { "Device ID" to it },
+                action.text("requestor")?.let { "Collected by" to it },
+                action.text("creationDateTimeUtc")?.let { "Collected at" to it },
+            ),
         )?.let { return@tool it }
         render(client.get("/api/machineactions/${seg(actionId)}/getPackageUri", bucket = RateBucket.PACKAGE_URI))
     }

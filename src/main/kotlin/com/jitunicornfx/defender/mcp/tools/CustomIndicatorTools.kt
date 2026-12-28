@@ -65,6 +65,24 @@ object CustomIndicatorTools {
         "microsoft.com", "windows.com", "windowsupdate.com", "microsoftonline.com", "office.com", "office365.com",
         "live.com", "azure.com", "azureedge.net", "msftauth.net", "security.microsoft.com", "securitycenter.microsoft.com",
         "windows.net", "digicert.com", "verisign.com", "akamaiedge.net", "akadns.net",
+        "sharepoint.com", "office.net", "microsoft.us", "microsoftonline.us", "office365.us",
+    )
+
+    /**
+     * Critical suffixes under which customers (and attackers) publish their own content, with the number of labels
+     * that name one customer: `evil.blob.core.windows.net` is one tenant, `eastus.cloudapp.azure.com` a whole region.
+     */
+    private val CUSTOMER_CONTENT_SUFFIXES = mapOf(
+        "blob.core.windows.net" to 1, "file.core.windows.net" to 1, "dfs.core.windows.net" to 1, "web.core.windows.net" to 2,
+        "azurewebsites.net" to 1, "azureedge.net" to 1, "cloudapp.azure.com" to 2, "sharepoint.com" to 1,
+    )
+
+    /** Service hosts (sign-in, update, Defender, Graph, mail) where flagging any path would break the service. */
+    private val SERVICE_SUFFIXES = setOf(
+        "microsoftonline.com", "msftauth.net", "windowsupdate.com", "update.microsoft.com", "security.microsoft.com",
+        "securitycenter.microsoft.com", "graph.microsoft.com", "login.microsoft.com", "login.windows.net", "login.live.com",
+        "graph.windows.net", "management.azure.com", "office365.com",
+        "microsoftonline.us", "securitycenter.microsoft.us", "graph.microsoft.us", "dod-graph.microsoft.us", "office365.us",
     )
 
     private val HEX = Regex("^[0-9a-fA-F]+$")
@@ -114,13 +132,33 @@ object CustomIndicatorTools {
         }
     }
 
+    private fun String.isWithin(suffix: String) = this == suffix || endsWith(".$suffix")
+
+    /** Whether [host] belongs to a single customer of a critical platform, e.g. `evil.blob.core.windows.net`. */
+    private fun isCustomerContent(host: String): Boolean = CUSTOMER_CONTENT_SUFFIXES.any { (suffix, labels) ->
+        host.endsWith(".$suffix") && host.removeSuffix(".$suffix").split('.').size >= labels
+    }
+
     /**
-     * True when blocking [domain] would also block a critical Microsoft/PKI domain: the domain is one, or a
-     * parent of one (blocking `com` would block everything). A *subdomain* of a critical domain stays allowed:
-     * attackers host payloads on e.g. `evil.blob.core.windows.net`, and blocking that host must remain possible.
+     * True when blocking [domain] would also block a critical Microsoft/PKI domain: the domain is one, a parent
+     * of one (blocking `com` would block everything) or a first-party host below one (`login.microsoftonline.com`).
+     * Customer-content subdomains stay allowed: attackers host payloads on e.g. `evil.blob.core.windows.net`,
+     * and blocking that host must remain possible.
      */
     internal fun isCriticalDomain(domain: String): Boolean =
-        CRITICAL_DOMAINS.any { domain == it || it.endsWith(".$domain") }
+        !isCustomerContent(domain) && CRITICAL_DOMAINS.any { domain.isWithin(it) || it.endsWith(".$domain") }
+
+    private fun urlHost(url: String): String? = runCatching { URI(url).host }.getOrNull()?.lowercase()?.trimEnd('.')
+
+    /**
+     * True when flagging [url] would hit a critical service: any URL on a [SERVICE_SUFFIXES] host, or the root
+     * (which stands for the whole site) of any other critical host. A deeper path elsewhere is narrow enough.
+     */
+    internal fun isCriticalUrl(url: String): Boolean {
+        val host = urlHost(url) ?: return true
+        if (!isCriticalDomain(host)) return false
+        return SERVICE_SUFFIXES.any { host.isWithin(it) } || URI(url).path.orEmpty().all { it == '/' || it == '.' }
+    }
 
     private fun JsonObject.text(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
 
@@ -207,10 +245,12 @@ object CustomIndicatorTools {
                     "indicators are allowed at the write level. Nothing was changed.",
             )
         }
-        if (type == "DomainName" && action != "Allowed" && isCriticalDomain(value)) {
+        val critical = (type == "DomainName" && isCriticalDomain(value)) || (type == "Url" && isCriticalUrl(value))
+        if (critical && action != "Allowed") {
             return@tool errorResult(
-                "Refused: blocking or flagging this domain (and all its subdomains) would affect a domain Windows, Defender or " +
-                    "Microsoft 365 depend on. Narrow it to a specific URL, or have an administrator do it in the portal. Nothing was changed.",
+                "Refused: blocking or flagging this domain or URL would affect a host that Windows, Defender or Microsoft 365 depend on. " +
+                    "Narrow it to one customer's host name or (outside sign-in and service hosts) a URL with a specific path, or have an " +
+                    "administrator do it in the portal. Nothing was changed.",
             )
         }
 
@@ -234,7 +274,12 @@ object CustomIndicatorTools {
             if (overwritten.isEmpty()) add("Existing $type indicator" to "none: this creates a new indicator")
             overwritten.take(3).forEach { add("Existing indicator that will be OVERWRITTEN" to describe(it)) }
             existing.filter { it !in overwritten }.take(3).forEach { add("Other indicator for this value (unchanged)" to describe(it)) }
-            if (type == "Url") runCatching { URI(value).host }.getOrNull()?.let { add("URL host" to it) }
+            if (type == "Url") {
+                urlHost(value)?.let {
+                    add("URL host" to it)
+                    if (action != "Allowed" && isCriticalDomain(it)) add("WARNING" to "$it is a Microsoft or PKI host that Windows, Defender or Microsoft 365 may depend on")
+                }
+            }
         }
         val scope = groups?.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "ALL devices in the tenant"
         authorize(
@@ -248,9 +293,29 @@ object CustomIndicatorTools {
                 add("Scope" to scope)
                 add("Title" to title)
                 add("Description" to description)
+                recommended?.let { add("Recommended actions" to it) }
+                severity?.let { add("Severity" to it) }
+                add("Generate alert" to generateAlert.toString())
             },
             facts = facts,
         )?.let { return@tool it }
+        if (approvalTookTime) {
+            // The approver agreed to the indicators listed above; anything created or changed meanwhile was not approved.
+            fun List<JsonObject>.sameType() = filter { it.text("indicatorType").equals(type, ignoreCase = true) }
+                .map { it.text("id") to it.text("action")?.lowercase() }.toSet()
+            val again = recheck { existingFor(value) }
+            if (again == null || again.sameType() != existing.sameType()) {
+                recordRefusal(
+                    if (again == null) "refused_recheck_failed" else "refused_target_changed",
+                    "Approved indicator refused: the existing indicators for this value changed or could not be re-checked",
+                    listOf("Value" to value, "Type" to type, "Action" to action),
+                )
+                return@tool errorResult(
+                    "Refused: the existing indicators for this value changed, or could not be re-checked, after approval, so submitting " +
+                        "might overwrite one the approver did not see. Nothing was changed. Submit again to get a new approval.",
+                )
+            }
+        }
 
         render(
             client.request(

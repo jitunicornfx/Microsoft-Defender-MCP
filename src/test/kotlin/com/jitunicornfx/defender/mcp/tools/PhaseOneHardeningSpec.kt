@@ -16,6 +16,7 @@ import io.kotest.datatest.withData
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
+import io.kotest.matchers.string.shouldNotContain
 import io.ktor.client.request.HttpRequestData
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
@@ -87,6 +88,47 @@ class PhaseOneHardeningSpec : FunSpec({
             val h = harness(protected = emptySet()) { Canned(body = "{}") }
             h.call(MachineTools.updateMachine, "machine_id" to MACHINE_ID, "machine_tags" to listOf("prod")).failed shouldBe false
             h.fake.apiRequests.map { it.request.method } shouldBe listOf(HttpMethod.Patch)
+        }
+    }
+
+    context("approval prompts and re-checks around protected tags") {
+        fun attended(api: (HttpRequestData) -> Canned) =
+            ToolHarness(config = testConfig(access = AccessLevel.DESTRUCTIVE).copy(protectedTags = setOf("tier0")), fake = FakeDefender(api = api))
+
+        test("adding a protected tag states its effect in the prompt and the audit line, in all three tools") {
+            val calls: List<suspend (ToolHarness, String) -> Unit> = listOf(
+                { h, t -> h.call(MachineTools.tagMachine, "machine_id" to MACHINE_ID, "tag" to t, "action" to "Add").failed shouldBe false },
+                { h, t -> h.call(MachineTools.tagMachinesBulk, "machine_ids" to listOf(MACHINE_ID), "tag" to t, "action" to "Add").failed shouldBe false },
+                { h, t -> h.call(MachineTools.updateMachine, "machine_id" to MACHINE_ID, "machine_tags" to listOf(t, "x")).failed shouldBe false },
+            )
+            calls.forEach { call ->
+                val h = attended { machine("[]") }
+                call(h, "Tier0")
+                h.approver.lastMessage!! shouldContain "PROTECTED TAG: this server will no longer contain"
+                h.audit.lines.single() shouldContain "PROTECTED TAG"
+                val plain = attended { machine("[]") }
+                call(plain, "prod")
+                plain.approver.lastMessage!! shouldNotContain "PROTECTED TAG"
+            }
+        }
+
+        test("update_machine shows which current tags will be removed") {
+            val h = attended { machine() }
+            h.call(MachineTools.updateMachine, "machine_id" to MACHINE_ID, "machine_tags" to listOf("tier0")).failed shouldBe false
+            h.approver.lastMessage!! shouldContain "- Current tags that will be REMOVED: \"prod\""
+        }
+
+        withData(
+            nameFn = { "update_machine re-reads the tags after approval: ${it.first}" },
+            "protected tag added" to machine(),
+            "unreadable" to Canned(status = HttpStatusCode.NotFound, body = "{}"),
+        ) { (_, after) ->
+            lateinit var h: ToolHarness
+            h = attended { if (h.approver.asked == 0) machine("[]") else after }
+            h.call(MachineTools.updateMachine, "machine_id" to MACHINE_ID, "machine_tags" to listOf("prod")).failed shouldBe true
+            h.approver.asked shouldBe 1
+            h.writes().shouldBeEmpty()
+            h.audit.lines.last() shouldContain "\"outcome\":\"refused_"
         }
     }
 

@@ -1,0 +1,43 @@
+name: Release
+
+# Pushing a vX.Y.Z tag runs every check, builds the JAR and prepares a DRAFT release. Installed servers update
+# themselves from the latest published release, so a person reviews the draft and publishes it.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-disabled: true # never build a release from cached state
+      - name: Check that the tag matches the project version
+        run: grep -qxF "version = \"${GITHUB_REF_NAME#v}\"" build.gradle.kts
+      - run: ./gradlew release --no-build-cache --console=plain
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: build/libs/microsoft-defender-mcp-*-all.jar
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes
+          --title "$GITHUB_REF_NAME"
+          build/libs/microsoft-defender-mcp-*-all.jar build/libs/microsoft-defender-mcp-*-all.jar.sha256

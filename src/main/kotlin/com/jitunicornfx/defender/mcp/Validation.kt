@@ -377,15 +377,34 @@ object OData {
  * and cross-scope references, are refused. String literals and comments are stripped before the
  * check so that the words inside a string never cause a false refusal, and the check runs on the
  * code that will actually execute.
+ *
+ * That only works while this lexer and Kusto's agree on where every literal ends, so [scan] follows
+ * Kusto's rules and anything the two could read differently is refused rather than guessed at.
  */
 object KqlGuard {
     const val MAX_QUERY_LENGTH = 20_000
 
     private val DENIED = listOf(
         "externaldata" to "fetches data from external URLs",
+        "external_data" to "fetches data from external URLs", // Kusto's alias for externaldata
         "external_table" to "reads external storage",
         "http_request" to "makes outbound HTTP requests",
         "http_request_post" to "makes outbound HTTP requests",
+        "sql_request" to "connects to an external database",
+        "mysql_request" to "connects to an external database",
+        "postgresql_request" to "connects to an external database",
+        "cosmosdb_sql_request" to "connects to an external database",
+        "dax_request" to "connects to an external service",
+        "gql_request" to "connects to an external service",
+        "execute_query" to "connects to another cluster",
+        "execute_show_command" to "connects to another cluster",
+        "infer_storage_schema" to "reads external storage",
+        "infer_storage_schema_with_suggestions" to "reads external storage",
+        "azure_digital_twins_query_request" to "calls an external service",
+        "ai_embed_text" to "calls an external service",
+        "ai_embeddings" to "calls an external service",
+        "ai_chat_completion" to "calls an external service",
+        "ai_chat_completion_prompt" to "calls an external service",
         "cluster" to "references another cluster",
         "database" to "references another database",
         "workspace" to "references another workspace",
@@ -394,74 +413,158 @@ object KqlGuard {
         "arg" to "references Azure Resource Graph",
     )
 
-    /** Length of a string-literal prefix at [i] (`@`, `h`, `h@`) when a quote follows it, else 0. */
-    private fun stringPrefixLength(query: String, i: Int): Int {
-        fun isQuote(at: Int) = at < query.length && (query[at] == '\'' || query[at] == '"')
-        val c = query[i]
-        return when {
-            c == '@' && isQuote(i + 1) -> 1
-            (c == 'h' || c == 'H') && isQuote(i + 1) -> 1
-            (c == 'h' || c == 'H') && i + 1 < query.length && query[i + 1] == '@' && isQuote(i + 2) -> 2
-            else -> 0
-        }
+    /** `evaluate` plugins that work only on the query's own data. Anything else is refused, so a new outbound plugin is too. */
+    private val LOCAL_PLUGINS = setOf(
+        "active_users_count", "activity_counts_metrics", "activity_engagement", "activity_metrics", "autocluster", "bag_unpack",
+        "basket", "dcount_intersect", "diffpatterns", "diffpatterns_text", "funnel_sequence", "funnel_sequence_completion",
+        "ipv4_lookup", "ipv6_lookup", "narrow", "new_activity_metrics", "pivot", "preview", "rolling_percentile", "rows_near",
+        "schema_merge", "sequence_detect", "session_count", "sliding_window_counts",
+    )
+    private val EVALUATE_WORD = Regex("(?<![a-z0-9_])evaluate(?![a-z0-9_])")
+    private val EVALUATE = Regex("(?<![a-z0-9_])evaluate\\s+(?:hint\\.[a-z0-9_.]+\\s*=\\s*[a-z0-9_]+\\s+)*([a-z0-9_]+)\\s*\\(")
+
+    private val MULTILINE_QUOTES = listOf("```", "~~~")
+
+    /** Read as units, so the `~` of `=~` is never taken for the start of a `~~~` literal. */
+    private val OPERATORS = listOf("==", "=~", "=>", "!=", "!~", "<=", ">=", "<>")
+
+    /** `datetime(...)` and friends: Kusto reads the text up to `)` raw, so a quote in there does not open a string. */
+    private val RAW_LITERAL_TYPES = setOf(
+        "bool", "boolean", "date", "datetime", "decimal", "double", "guid", "int", "int32", "int64", "long", "real", "time", "timespan",
+        "typeof", "uniqueid", "uuid",
+    )
+    private val ONE_PLAIN_STRING = Regex("^\\s*(?:'[^'\"\\\\`~]*'|\"[^'\"\\\\`~]*\")\\s*$")
+
+    /** A call through a quoted name, such as `['cluster']('x')`, after literals became `""`. */
+    private val QUOTED_CALL = Regex("\\[\\s*\"\"\\s*]\\s*\\(")
+
+    // Backstop that does not depend on where literals end: the operators that reach arbitrary URLs, written as a call.
+    private const val EXTERNAL_CALL = "(?<![a-z0-9_])(externaldata|external_data|external_table)\\s*(?:\\(|//"
+    private val EXTERNAL_CALL_IN_LITERAL = Regex("$EXTERNAL_CALL)")
+    private val EXTERNAL_CALL_IN_COMMENT = Regex("$EXTERNAL_CALL|$)")
+    private val QUOTE_CHARS = charArrayOf('\'', '"', '`', '~')
+
+    /** Text after a quote in a comment could be live code to a lexer that ended an earlier string elsewhere. */
+    private fun hidesExternalCall(comment: String): Boolean {
+        val quote = comment.indexOfAny(QUOTE_CHARS)
+        return quote >= 0 && EXTERNAL_CALL_IN_COMMENT.containsMatchIn(normalize(comment.substring(quote)))
     }
 
-    /** Remove `//` comments and every kind of KQL string literal, keeping code structure. */
-    internal fun stripLiteralsAndComments(query: String): String {
-        val out = StringBuilder(query.length)
-        var i = 0
+    /** [query] split into executable [code] (each literal replaced by `""`), literal bodies and comments. */
+    internal class Scan(val code: String, val literals: List<String>, val comments: List<String>, val problem: String?)
+
+    private fun isLineBreak(c: Char) = c == '\n' || c == '\r'
+    private fun isIdentifierChar(c: Char) = c.isLetterOrDigit() || c == '_'
+
+    /** Offset from [i] of the opening quote of a literal starting there (after `h`, `@` or `h@`), or -1. */
+    private fun literalPrefixLength(query: String, i: Int): Int {
+        var at = i
+        if (query[at] == 'h' || query[at] == 'H') at++
+        if (query.getOrNull(at) == '@') at++
+        val c = query.getOrNull(at) ?: return -1
+        return if (c == '\'' || c == '"' || MULTILINE_QUOTES.any { query.startsWith(it, at) }) at - i else -1
+    }
+
+    /** False when the type keyword ending at [from] opens a raw literal that Kusto and [scan] could end differently. */
+    private fun rawLiteralIsPlain(query: String, from: Int): Boolean {
+        var i = from
+        while (i < query.length) {
+            if (query[i].isWhitespace()) i++
+            else if (query.startsWith("//", i)) while (i < query.length && !isLineBreak(query[i])) i++
+            else break
+        }
+        if (query.getOrNull(i) != '(') return true
+        val end = query.indexOf(')', i).let { if (it < 0) query.length else it }
+        val body = query.substring(i + 1, end)
+        return (body.none { it in "'\"`~#" } && "//" !in body) || ONE_PLAIN_STRING.matches(body)
+    }
+
+    internal fun scan(query: String): Scan {
+        val code = StringBuilder(query.length)
+        val literals = mutableListOf<String>()
+        val comments = mutableListOf<String>()
+        var problem: String? = null
+        fun flag(text: String) {
+            if (problem == null) problem = text
+        }
         val n = query.length
+        var i = 0
         while (i < n) {
             val c = query[i]
+            val prefix = literalPrefixLength(query, i)
+            val operator = OPERATORS.firstOrNull { query.startsWith(it, i) }
             when {
-                c == '/' && i + 1 < n && query[i + 1] == '/' -> {
+                query.startsWith("//", i) -> {
                     // Kusto ends a comment at any line break, CR included.
-                    while (i < n && query[i] != '\n' && query[i] != '\r') i++
+                    val start = i
+                    while (i < n && !isLineBreak(query[i])) i++
+                    comments += query.substring(start, i)
                 }
-                c == '`' && query.startsWith("```", i) -> {
-                    val end = query.indexOf("```", i + 3)
-                    i = if (end < 0) n else end + 3
-                    out.append("\"\"")
-                }
-                (c == '@' || c == 'h' || c == 'H') && (i == 0 || !query[i - 1].isLetterOrDigit()) &&
-                    stringPrefixLength(query, i) > 0 -> {
-                    // Verbatim (@'...'), obfuscated (h'...') and obfuscated verbatim (h@'...') strings.
-                    val prefix = stringPrefixLength(query, i)
-                    val quote = query[i + prefix]
-                    val verbatim = query[i + prefix - 1] == '@'
-                    i += prefix + 1
-                    while (i < n) {
-                        if (query[i] == quote) {
-                            if (verbatim && i + 1 < n && query[i + 1] == quote) {
-                                i += 2
-                                continue
+                prefix >= 0 -> {
+                    val open = i + prefix
+                    val multiline = MULTILINE_QUOTES.firstOrNull { query.startsWith(it, open) }
+                    if (multiline != null) {
+                        val end = query.indexOf(multiline, open + multiline.length)
+                        if (end < 0) flag("an unterminated multi-line string")
+                        literals += query.substring(open + multiline.length, if (end < 0) n else end)
+                        i = if (end < 0) n else end + multiline.length
+                    } else {
+                        // '@' always makes the literal verbatim: a backslash is then an ordinary character.
+                        val verbatim = prefix > 0 && query[open - 1] == '@'
+                        val quote = query[open]
+                        var at = open + 1
+                        var closed = false
+                        while (at < n && !isLineBreak(query[at])) {
+                            if (query[at] == quote) {
+                                if (!verbatim || query.getOrNull(at + 1) != quote) {
+                                    closed = true
+                                    break
+                                }
+                                at += 2
+                            } else {
+                                at += if (!verbatim && query[at] == '\\' && at + 1 < n && !isLineBreak(query[at + 1])) 2 else 1
                             }
-                            break
                         }
-                        if (!verbatim && query[i] == '\\') i++
-                        i++
+                        if (!closed) flag("a string that is not closed on its own line")
+                        literals += query.substring(open + 1, at)
+                        i = if (closed) at + 1 else at
                     }
-                    i++
-                    out.append("\"\"")
+                    code.append("\"\"")
                 }
-                c == '\'' || c == '"' -> {
-                    val quote = c
-                    i++
-                    while (i < n && query[i] != quote) {
-                        if (query[i] == '\\') i++
+                isIdentifierChar(c) -> {
+                    val start = i
+                    while (i < n && isIdentifierChar(query[i])) i++
+                    val word = query.substring(start, i)
+                    if (word.lowercase() in RAW_LITERAL_TYPES && !rawLiteralIsPlain(query, i)) {
+                        flag("quotes or comments inside $word(...) other than one plain string")
+                    }
+                    code.append(word)
+                    // `in~` (and `!in~`) is one token; Kusto keywords are case-sensitive.
+                    if (word == "in" && query.getOrNull(i) == '~') {
+                        code.append('~')
                         i++
                     }
-                    i++
-                    out.append("\"\"")
+                }
+                operator != null -> {
+                    code.append(operator)
+                    i += operator.length
                 }
                 else -> {
-                    out.append(c)
+                    if (c == '#' || c == '`' || c == '~') flag("a '$c' outside a string")
+                    code.append(c)
                     i++
                 }
             }
         }
-        return out.toString()
+        return Scan(code.toString(), literals, comments, problem)
     }
+
+    /** Remove `//` comments and every kind of KQL string literal, keeping code structure. */
+    internal fun stripLiteralsAndComments(query: String): String = scan(query).code
+
+    /** Lowercased, with every kind of space Kusto accepts (such as U+00A0) turned into a plain one. */
+    private fun normalize(text: String): String =
+        buildString(text.length) { text.forEach { append(if (it.isWhitespace()) ' ' else it) } }.lowercase()
 
     /** Validate [query]; returns it trimmed or throws [IllegalArgumentException]. */
     fun validate(query: String): String {
@@ -472,17 +575,38 @@ object KqlGuard {
             "query must not contain control characters."
         }
         require(!Validators.INVISIBLE.containsMatchIn(q)) { "query must not contain invisible or bidirectional-control characters." }
-        val code = stripLiteralsAndComments(q).lowercase()
+        val scan = scan(q)
+        val code = normalize(scan.code)
         for ((word, why) in DENIED) {
             // Operators/functions are followed by '(' or whitespace; plain identifiers like a column
             // named "app" in `project app = 1` are rare in hunting but would be refused with a clear message.
-            val pattern = Regex("(?<![a-z0-9_])" + Regex.escape(word) + "\\s*\\(")
-            val bare = word == "externaldata" || word == "external_table"
+            val pattern = Regex("(?<![a-z0-9_])" + Regex.escape(word) + "[\\s\\]}]*\\(")
+            val bare = word == "externaldata" || word == "external_data" || word == "external_table"
             val matched = pattern.containsMatchIn(code) ||
                 (bare && Regex("(?<![a-z0-9_])" + Regex.escape(word) + "(?![a-z0-9_])").containsMatchIn(code))
             require(!matched) {
                 "query uses '$word', which $why; it is blocked to prevent data leaving the tenant."
             }
+        }
+        // Every `evaluate` must be one this can read, or an unusual spelling would skip the list.
+        EVALUATE_WORD.findAll(code).map { EVALUATE.matchAt(code, it.range.first)?.groupValues?.get(1) ?: "(unreadable)" }.firstOrNull { it !in LOCAL_PLUGINS }?.let {
+            throw IllegalArgumentException(
+                "query uses the plugin '${it.take(60)}', which is not known to work only on the query's own data; it is blocked to " +
+                    "prevent data leaving the tenant.",
+            )
+        }
+        require(scan.problem == null) {
+            "query contains ${scan.problem}; it is blocked because the text after it could not be checked reliably."
+        }
+        require(!QUOTED_CALL.containsMatchIn(code)) {
+            "query calls a function through a quoted name (['name'](...)); it is blocked to prevent data leaving the tenant."
+        }
+        require(
+            scan.literals.none { EXTERNAL_CALL_IN_LITERAL.containsMatchIn(normalize(it)) } &&
+                scan.comments.none(::hidesExternalCall),
+        ) {
+            "query contains a call to 'externaldata' or 'external_table' inside a string or comment; it is blocked to prevent data " +
+                "leaving the tenant. To search for the text, use the word without the parenthesis, and remove it from comments."
         }
         return q
     }

@@ -45,7 +45,7 @@ object ResponseTools {
     /** What the server learned about a target before asking for approval, or why it refused to ask at all. */
     internal sealed interface Preview {
         data class Ready(val facts: List<Pair<String, String>>) : Preview
-        data class Refused(val result: CallToolResult) : Preview
+        data class Refused(val result: CallToolResult, val protectedTag: Boolean = false) : Preview
     }
 
     private fun JsonObject.text(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
@@ -54,8 +54,16 @@ object ResponseTools {
      * Look the device up and turn it into approval facts. For containment ([enforce] = true) the lookup
      * must succeed (no preview, no action) and a device carrying a protected tag is refused outright.
      * For recovery actions a failed lookup only means no facts: undoing containment must stay possible.
+     *
+     * With [refuseProtected] = false a protected device is not refused; the approver is told about the tag
+     * instead (forensics on a Tier-0 device is legitimate). [purpose] names the action in refusal messages.
      */
-    internal suspend fun ToolCall.machinePreview(machineId: String, enforce: Boolean): Preview {
+    internal suspend fun ToolCall.machinePreview(
+        machineId: String,
+        enforce: Boolean,
+        refuseProtected: Boolean = enforce,
+        purpose: String = "containment action",
+    ): Preview {
         val response = client.get("/api/machines/${seg(machineId)}")
         val machine = if (response.ok) runCatching { JsonCodec.compact.parseToJsonElement(response.text) as? JsonObject }.getOrNull() else null
         if (machine == null) {
@@ -64,8 +72,8 @@ object ResponseTools {
                 val shown = render(response)
                 return Preview.Refused(
                     errorResult(
-                        "Refused: the device could not be looked up before a containment action (HTTP ${response.status}), and this " +
-                            "server never contains a device it cannot first show to the approver. Nothing was changed.\n\n" +
+                        "Refused: the device could not be looked up before a $purpose (HTTP ${response.status}), and this " +
+                            "server never acts on a device it cannot first show to the approver. Nothing was changed.\n\n" +
                             shown.content.filterIsInstance<io.modelcontextprotocol.kotlin.sdk.types.TextContent>().joinToString("\n") { it.text },
                     ),
                 )
@@ -73,31 +81,46 @@ object ResponseTools {
             return Preview.Refused(errorResult("Refused: Defender's device record could not be read, so nothing was changed."))
         }
         val tags = (machine["machineTags"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList()
-        if (enforce) {
-            val hit = tags.firstOrNull { ctx.config.isProtectedTag(it) }
+        val hit = tags.firstOrNull { ctx.config.isProtectedTag(it) }
+        if (refuseProtected) {
             if (hit != null) {
                 // Audited distinctly: tags can also be set on the endpoint itself (registry device tagging), so a
                 // device that suddenly cannot be contained is something a SOC must be able to spot.
-                ctx.gate.recordRefusal(spec.name, "refused_protected_tag", "Containment refused for protected device $machineId", listOf("Device ID" to machineId))
+                recordRefusal("refused_protected_tag", "Containment refused for protected device $machineId", listOf("Device ID" to machineId))
                 return Preview.Refused(
                     errorResult(
                         "Refused: the device carries a protected tag listed in ${com.jitunicornfx.defender.mcp.Config.ENV_PROTECTED_TAGS}, " +
                             "so containment actions on it must be performed by a human in the Defender portal. Nothing was changed.",
                     ),
+                    protectedTag = true,
                 )
             }
         }
         return Preview.Ready(
             listOfNotNull(
+                hit?.let { "PROTECTED DEVICE" to "carries the protected tag '$it'" },
                 machine.text("computerDnsName")?.let { "Device name" to it },
                 machine.text("osPlatform")?.let { "OS" to (it + (machine.text("version")?.let { v -> " $v" } ?: "")) },
                 machine.text("healthStatus")?.let { "Sensor health" to it },
                 machine.text("deviceValue")?.let { "Device value" to it },
                 machine.text("rbacGroupName")?.let { "Device group" to it },
                 machine.text("lastSeen")?.let { "Last seen" to it },
-                tags.takeIf { it.isNotEmpty() }?.let { "Tags" to it.joinToString(", ").take(200) },
+                tags.takeIf { it.isNotEmpty() }?.let { "Tags" to it.joinToString(", ") },
             ),
         )
+    }
+
+    /**
+     * Repeat the protected-tag check after approval: the prompt can stay open for minutes, and a tag added
+     * meanwhile must win. Null when the action may go ahead; an unreadable device refuses.
+     */
+    internal suspend fun ToolCall.recheckProtection(machineId: String): CallToolResult? {
+        if (!approvalTookTime || ctx.config.normalizedProtectedTags.isEmpty()) return null
+        val again = recheck { machinePreview(machineId, enforce = true) }
+        if (again is Preview.Ready) return null
+        if (again is Preview.Refused && again.protectedTag) return again.result // already audited
+        recordRefusal("refused_recheck_failed", "Approved action refused: device $machineId could not be re-checked", listOf("Device ID" to machineId))
+        return errorResult("Refused: the device's protected tags could not be re-checked after approval, so nothing was changed.")
     }
 
     private fun containmentComment(raw: String): String {
@@ -152,6 +175,7 @@ object ResponseTools {
             facts = (preview as Preview.Ready).facts,
             containment = true,
         )?.let { return@tool it }
+        recheckProtection(id)?.let { return@tool it }
         post("/api/machines/${seg(id)}/isolate", jsonOf("Comment" to comment, "IsolationType" to type))
     }
 
@@ -188,6 +212,7 @@ object ResponseTools {
             facts = (preview as Preview.Ready).facts,
             containment = true,
         )?.let { return@tool it }
+        recheckProtection(id)?.let { return@tool it }
         post("/api/machines/${seg(id)}/restrictCodeExecution", jsonOf("Comment" to comment))
     }
 
@@ -287,6 +312,7 @@ object ResponseTools {
             facts = (device as Preview.Ready).facts + (file as Preview.Ready).facts,
             containment = true,
         )?.let { return@tool it }
+        recheckProtection(id)?.let { return@tool it }
         post("/api/machines/${seg(id)}/StopAndQuarantineFile", jsonOf("Comment" to comment, "Sha1" to sha1))
     }
 
